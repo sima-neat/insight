@@ -321,11 +321,12 @@ Examples:
 ```bash
 neat-insight-metadata-test --count 1 --types object-detection
 neat-insight-metadata-test --count 4 --types object-detection,classification --fps 30
-HARNESS="$(/opt/neat-insight/venv/bin/python -c 'import os, neat_insight.tools as t; print(os.path.dirname(t.__file__))')/multisrc-harness.sh"
-bash "$HARNESS" start --count 16 --video-dir <dir-with-16-clips> --meta-types object-detection,segmentation
+INSIGHT_VENV="$(neat --json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["insight"]["venv"])' 2>/dev/null || echo "${NEAT_INSIGHT_VENV_DIR:-$HOME/.simaai/neat-insight/venv}")"
+HARNESS="$("$INSIGHT_VENV/bin/python" -c 'import os, neat_insight.tools as t; print(os.path.dirname(t.__file__))')/multisrc-harness.sh"
+PATH="$INSIGHT_VENV/bin:$PATH" bash "$HARNESS" start --count 16 --video-dir <dir-with-16-clips> --meta-types object-detection,segmentation
 ```
 
-The multi-source harness ships inside the Insight package, so the example finds it with the Insight venv's Python (`insight.venv` from `neat --json`; `/opt/neat-insight/venv` in the SDK). It also streams video with `ffmpeg`, one file per channel from `--video-dir`.
+The multi-source harness ships inside the Insight package, so the example finds it with the Insight venv's Python: `insight.venv` from `neat --json` in the SDK, else `NEAT_INSIGHT_VENV_DIR` or the installer default `~/.simaai/neat-insight/venv` on a board. It runs the harness with that venv first on `PATH`, because the harness's metadata sender needs `neat-insight-metadata-test` or a Python that can import `neat_insight`. It also streams video with `ffmpeg`, one file per channel from `--video-dir`.
 
 The metadata sender targets UDP `9100+channel` by default and emits JSON compatible with Insight's metadata overlays. It supports `object-detection`, `classification`, `pose-estimation`, `segmentation`, and `tracking`, and sends several identities per type so color assignment can be checked.
 
