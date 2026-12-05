@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "uplink_mbps": 10000,
+  "port": 8554,
+  "destinations": [
+    {"cidr": "192.0.2.10/32", "rate_mbps": 800, "burst_kib": 32, "latency_ms": 100},
+    {"cidr": "192.0.2.11/32", "rate_mbps": 800, "burst_kib": 32, "latency_ms": 100}
+  ]
+}
