@@ -2,6 +2,10 @@
 set -euo pipefail
 
 image="${1:?Usage: bash mediaserver/smoke.sh IMAGE}"
+# Verify the publisher's long-timestamp pacing before exercising the service.
+docker run --rm -i --read-only --tmpfs /tmp --entrypoint python3 \
+    "$image" - < "$(dirname "$0")/test_pacing.py"
+
 media="$(docker volume create)"
 container=
 cleanup() {

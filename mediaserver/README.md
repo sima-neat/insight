@@ -138,6 +138,25 @@ Saving snapshots to S3 requires a separate IoT Rule. For NeatOps, store the
 latest snapshot per service with the broker receipt timestamp so the dashboard
 can identify stale reports.
 
+## Publisher pacing
+
+The image uses a stream-copy FFmpeg publisher built from the pinned 8.0.1
+source archive with `ffmpeg-readrate.patch`. The patch uses double precision for
+real-time pacing: single-precision microsecond arithmetic loses frame-level
+resolution as elapsed time or media timestamps grow. At roughly 23 days, its
+spacing reaches 131 ms, allowing several 30 FPS frames to arrive together.
+More CPU cores or link bandwidth does not restore that precision.
+
+The publisher supports the container's H.264, HEVC, and MJPEG inputs in MP4/MOV,
+Matroska, and AVI containers. The distribution's full FFmpeg and ffprobe remain
+available for media generation, probing, and playback. The image selects the
+publisher through `MEDIASERVER_PUBLISHER_FFMPEG`.
+
+The smoke test exercises large timestamps in a short stream-copy run and
+checks that frames arrive at a steady rate. It also verifies normal RTSP and
+HTTP playback. When evaluating scale, measure received frames, source pacing,
+and receiver drops as well as aggregate CPU and network usage.
+
 ## Build and publish
 
 ```sh

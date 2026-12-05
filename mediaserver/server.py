@@ -170,7 +170,8 @@ def status_catalog(catalog):
 
 def ffmpeg_input(path):
     return [
-        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-re",
+        os.environ.get("MEDIASERVER_PUBLISHER_FFMPEG", "ffmpeg"),
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-re",
         "-fflags", "+genpts+igndts", "-stream_loop", "-1", "-i", str(path),
         "-map", "0:v:0", "-an", "-c:v", "copy",
     ]

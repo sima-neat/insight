@@ -2,3 +2,4 @@
 !Dockerfile
 !mediamtx.yml
 !server.py
+!ffmpeg-readrate.patch
