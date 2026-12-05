@@ -177,12 +177,17 @@ example addresses and rates. The example uses a 10 Gb/s uplink and an 800 Mb/s
 budget for each of two 1 Gb/s paths. The 32 KiB burst and 100 ms queue limit are
 explicit settings to measure against the workload. A destination's budget
 must accommodate its readers and media bitrate. Queueing adds delivery latency.
+Unknown profile and destination keys are rejected. Before changing any queue,
+`apply` requires each burst to fit the interface MTU plus its Ethernet header;
+for example, MTU 9000 requires at least 9 KiB. `validate` checks the JSON alone,
+while `apply` also checks the running container's interfaces and MTU.
 
 ```sh
 python3 mediaserver/egress.py validate --profile /path/to/egress.json
 sudo python3 mediaserver/egress.py apply --container mediaserver --profile /path/to/egress.json
 sudo python3 mediaserver/egress.py status --container mediaserver
 sudo python3 mediaserver/egress.py clear --container mediaserver
+sudo python3 mediaserver/egress.py prune
 ```
 
 Run the apply step after creating the container and before connecting readers.
@@ -192,18 +197,31 @@ The helper records ownership under `/run/insight-mediaserver-egress` and refuses
 to replace or remove an unrelated policy. Ownership is recorded atomically
 before queue changes. If an apply is interrupted, run `clear` to remove its
 partial tree or `apply` to rebuild it. Apply the same completed profile again
-to keep the current policy. Applying a different profile recreates the owned queues.
+to keep the current policy. Applying a different profile recreates the owned queues
+and journals the previous profile before removing its tree. A failed replacement
+restores that profile. If restoration also fails, the error explains why and the
+journal retains the previous profile for the next `apply`. Replacing a root queue
+has a brief transition and discards its queued packets; apply before viewers connect.
 Clear removes the owned policy and restores the container's default queue.
 
-Apply supports containers with a single non-loopback interface named `eth0`.
-It rejects additional interfaces before changing queues, so a container on
+Apply supports one data interface named `eth0`. Unconfigured kernel fallback
+tunnels such as `tunl0` and `sit0` are ignored only while down, unaddressed,
+without configured endpoints, and unreferenced by routes. Active or configured
+additional interfaces are rejected before changing queues, so a container on
 multiple Docker networks requires a separate egress policy. `clear` still
 removes an owned `eth0` policy if another interface was attached afterward.
 Profile errors and failed commands report their reason on standard error.
 
+`prune` removes this tool's markers, temporary files, and per-namespace lock files
+only after their namespace has no process/thread, pinned namespace descriptor,
+or named namespace mount. Live namespace state is retained. A global command
+lock serializes pruning with apply/clear; the single global lock file remains.
+
 The native Linux CI check verifies paced delivery without changing response bytes,
 idempotent application, recovery after a killed apply, rollback, command error
 reporting, multi-network rejection, and refusal to alter an unrelated policy.
+It also checks failed profile replacement, default tunnels, jumbo-MTU rejection,
+strict profile keys, and pruning after container removal.
 
 ## Build and publish
 
@@ -214,4 +232,4 @@ bash mediaserver/smoke.sh insight-mediaserver:local
 sudo python3 mediaserver/test_egress.py --image insight-mediaserver:local
 ```
 
-The GitHub Actions workflow runs playback and viewer-count smoke tests on Linux amd64 and arm64. After both pass, pushes to `develop` publish `:develop`, pushes to `main` publish `:latest`, and tags such as `mediaserver-v1.2.3` publish `:1.2.3`. Published builds also get a commit SHA tag. The workflow uses the repository’s GitHub token for GHCR.
+The GitHub Actions workflow runs playback and viewer-count smoke tests on Linux amd64 and arm64. After both pass, publishing builds each architecture on its matching native runner, pushes image digests with provenance and SBOMs, and combines them into one manifest. The FFmpeg compile does not use QEMU. Pushes to `develop` publish `:develop`, pushes to `main` publish `:latest`, and tags such as `mediaserver-v1.2.3` publish `:1.2.3`. Published builds also get a commit SHA tag. The workflow uses the repository’s GitHub token for GHCR.
