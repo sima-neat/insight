@@ -157,11 +157,51 @@ checks that frames arrive at a steady rate. It also verifies normal RTSP and
 HTTP playback. When evaluating scale, measure received frames, source pacing,
 and receiver drops as well as aggregate CPU and network usage.
 
+## Pace delivery to slower downstream links
+
+When a fast server fans out the same frame to many readers, low average link
+use can still hide packet bursts. Check TCP retransmissions and the receiver's
+NIC FIFO counters as well as RTP sequence numbers. TCP can recover missing
+segments while delaying complete video frames.
+
+On a Linux Docker host, `egress.py` applies an explicit RTSP budget per IPv4
+destination or CIDR. Each destination represents a shared downstream path as
+seen by the server, including its address after source NAT. The default port
+is 8554. An HTB tree shares the uplink across destinations, and a token bucket
+limits each destination's rate and burst size. Other traffic uses the uplink
+class.
+
+Copy `egress-profile.example.json` to a deployment configuration and replace its
+example addresses and rates. The example uses a 10 Gb/s uplink and an 800 Mb/s
+budget for each of two 1 Gb/s paths. The 32 KiB burst and 100 ms queue limit are
+explicit settings to measure against the workload. A destination's budget
+must accommodate its readers and media bitrate. Queueing adds delivery latency.
+
+```sh
+python3 mediaserver/egress.py validate --profile /path/to/egress.json
+sudo python3 mediaserver/egress.py apply --container mediaserver --profile /path/to/egress.json
+sudo python3 mediaserver/egress.py status --container mediaserver
+sudo python3 mediaserver/egress.py clear --container mediaserver
+```
+
+Run the apply step after creating the container and before connecting readers.
+Reapply it after recreating the container, because the policy belongs to that
+network namespace. The host needs Docker, Python 3, iproute2, and `nsenter`.
+The helper records ownership under `/run/insight-mediaserver-egress` and refuses
+to replace or remove an unrelated policy. Apply the same profile again to keep
+the current policy. Applying a different profile recreates the owned queues.
+Clear removes the owned policy and restores the container's default queue.
+
+The native Linux CI check verifies paced delivery without changing response bytes,
+idempotent application, rollback, and refusal to alter an unrelated policy.
+
 ## Build and publish
 
 ```sh
 docker build -t insight-mediaserver:local mediaserver
 bash mediaserver/smoke.sh insight-mediaserver:local
+# On the Linux Docker host:
+sudo python3 mediaserver/test_egress.py --image insight-mediaserver:local
 ```
 
 The GitHub Actions workflow runs playback and viewer-count smoke tests on Linux amd64 and arm64. After both pass, pushes to `develop` publish `:develop`, pushes to `main` publish `:latest`, and tags such as `mediaserver-v1.2.3` publish `:1.2.3`. Published builds also get a commit SHA tag. The workflow uses the repository’s GitHub token for GHCR.
