@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -61,11 +62,12 @@ def check_container(container):
             assert actual == expected, "Pacing changed the response bytes"
             assert elapsed >= 1.5, f"The transfer bypassed its rate budget: {elapsed:.3f}s"
             run(sys.executable, tool, "apply", "--container", container, "--profile", str(profile))
-            classes = json.loads(subprocess.check_output(
-                [*tc, "-s", "-j", "class", "show", "dev", "eth0"], text=True,
-            ))
-            assert any(item.get("handle") == "7b00:10" and item.get("stats", item).get("bytes", 0) >= len(expected)
-                       for item in classes), classes
+            # Older iproute2 releases emit invalid JSON for detailed HTB class stats.
+            classes = subprocess.check_output(
+                [*tc, "-s", "class", "show", "dev", "eth0"], text=True,
+            )
+            selected = re.search(r"(?m)^class htb 7b00:10 .*\n\s*Sent (\d+) bytes", classes)
+            assert selected and int(selected[1]) >= len(expected), classes
             print(f"Destination pacing preserved {len(actual)} bytes over {elapsed:.2f}s")
         finally:
             run(sys.executable, tool, "clear", "--container", container)

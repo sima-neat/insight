@@ -1,7 +1,6 @@
 """Apply an explicit RTSP egress budget per IPv4 destination on a Linux Docker host."""
 
 import argparse
-import contextlib
 import fcntl
 import ipaddress
 import json
@@ -59,6 +58,17 @@ class Network:
         # Pin the namespace so PID reuse cannot redirect a later command.
         self.fd = os.open(f"/proc/{self.info['pid']}/ns/net", os.O_RDONLY)
         self.inode = os.fstat(self.fd).st_ino
+        try:
+            cgroup = Path(f"/proc/{self.info['pid']}/cgroup").read_text()
+            if self.info["id"] not in cgroup:
+                raise ValueError("Run on the container's actual Linux Docker host")
+            if self.inode == os.stat("/proc/1/ns/net").st_ino:
+                raise ValueError("Refusing to change the host network namespace")
+            if self.inode != os.stat(f"/proc/{self.info['pid']}/ns/net").st_ino:
+                raise ValueError("The container changed network namespace; retry")
+        except BaseException:
+            os.close(self.fd)
+            raise
         self.marker = STATE / f"{self.info['id']}-{self.inode}.json"
 
     def tc(self, *args):
