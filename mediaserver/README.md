@@ -148,7 +148,8 @@ spacing reaches 131 ms, allowing several 30 FPS frames to arrive together.
 More CPU cores or link bandwidth does not restore that precision.
 
 The publisher supports the container's H.264, HEVC, and MJPEG inputs in MP4/MOV,
-Matroska, and AVI containers. The distribution's full FFmpeg and ffprobe remain
+Matroska, and AVI containers, including zlib-compressed MOV headers and
+Matroska tracks. The distribution's full FFmpeg and ffprobe remain
 available for media generation, probing, and playback. The image selects the
 publisher through `MEDIASERVER_PUBLISHER_FFMPEG`.
 
@@ -188,12 +189,21 @@ Run the apply step after creating the container and before connecting readers.
 Reapply it after recreating the container, because the policy belongs to that
 network namespace. The host needs Docker, Python 3, iproute2, and `nsenter`.
 The helper records ownership under `/run/insight-mediaserver-egress` and refuses
-to replace or remove an unrelated policy. Apply the same profile again to keep
-the current policy. Applying a different profile recreates the owned queues.
+to replace or remove an unrelated policy. Ownership is recorded atomically
+before queue changes. If an apply is interrupted, run `clear` to remove its
+partial tree or `apply` to rebuild it. Apply the same completed profile again
+to keep the current policy. Applying a different profile recreates the owned queues.
 Clear removes the owned policy and restores the container's default queue.
 
+Apply supports containers with a single non-loopback interface named `eth0`.
+It rejects additional interfaces before changing queues, so a container on
+multiple Docker networks requires a separate egress policy. `clear` still
+removes an owned `eth0` policy if another interface was attached afterward.
+Profile errors and failed commands report their reason on standard error.
+
 The native Linux CI check verifies paced delivery without changing response bytes,
-idempotent application, rollback, and refusal to alter an unrelated policy.
+idempotent application, recovery after a killed apply, rollback, command error
+reporting, multi-network rejection, and refusal to alter an unrelated policy.
 
 ## Build and publish
 

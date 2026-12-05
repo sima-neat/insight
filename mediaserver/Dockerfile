@@ -1,6 +1,6 @@
 FROM bluenviron/mediamtx:1.14.0@sha256:206139c58377b7544d6ef63f8af86bcf46b9e89262aaa6f7513e1347dbab7d36 AS rtsp
 FROM alpine:3.23 AS publisher
-RUN apk add --no-cache build-base curl patch xz
+RUN apk add --no-cache build-base curl patch xz zlib-dev
 ARG BUILD_JOBS=4
 WORKDIR /build
 COPY ffmpeg-readrate.patch /build/
@@ -10,7 +10,7 @@ RUN curl -fsSLO https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz \
     && cd ffmpeg-8.0.1 \
     && patch -p1 < ../ffmpeg-readrate.patch \
     && ./configure --disable-everything --disable-doc --disable-debug --disable-x86asm \
-        --disable-ffprobe --enable-ffmpeg --enable-protocol=file,pipe,tcp,rtp,udp \
+        --disable-ffprobe --enable-ffmpeg --enable-zlib --enable-protocol=file,pipe,tcp,rtp,udp \
         --enable-demuxer=mov,matroska,avi --enable-muxer=rtsp,rtp,mpjpeg,framecrc \
         --enable-parser=h264,hevc,mjpeg --enable-decoder=h264,hevc,mjpeg \
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
@@ -18,7 +18,7 @@ RUN curl -fsSLO https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz \
 
 FROM alpine:3.23
 
-RUN apk add --no-cache ca-certificates ffmpeg py3-paho-mqtt \
+RUN apk add --no-cache ca-certificates ffmpeg py3-paho-mqtt zlib \
     && addgroup -g 10001 media \
     && adduser -D -H -u 10001 -G media media
 COPY --from=rtsp /mediamtx /usr/local/bin/mediamtx

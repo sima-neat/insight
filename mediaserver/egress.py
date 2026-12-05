@@ -13,6 +13,12 @@ HANDLE = "7b00:"
 STATE = Path("/run/insight-mediaserver-egress")
 
 
+def error_detail(error):
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        return error.stderr.strip()
+    return str(error)
+
+
 def integer(value, minimum, maximum, name):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
@@ -21,16 +27,20 @@ def integer(value, minimum, maximum, name):
 
 def load_profile(path):
     spec = json.loads(Path(path).read_text())
+    if not isinstance(spec, dict):
+        raise ValueError("The profile must be a JSON object")
     if spec.get("schema_version") != 1:
         raise ValueError("The profile requires schema_version 1")
     uplink = integer(spec.get("uplink_mbps"), 1, 100000, "uplink_mbps")
     port = integer(spec.get("port", 8554), 1, 65535, "port")
     entries = spec.get("destinations", [])
-    if not 1 <= len(entries) <= 256 or len(entries) + 1 > uplink:
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 256 or len(entries) + 1 > uplink:
         raise ValueError("Provide 1 to 256 destinations and enough uplink for 1 Mb/s per class")
     destinations = []
     networks = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not isinstance(entry.get("cidr"), str):
+            raise ValueError(f"destinations[{index}] requires a string cidr")
         network = ipaddress.IPv4Network(entry["cidr"], strict=False)
         if any(network.overlaps(other) for other in networks):
             raise ValueError("Destination CIDRs must not overlap")
@@ -71,12 +81,21 @@ class Network:
             raise
         self.marker = STATE / f"{self.info['id']}-{self.inode}.json"
 
-    def tc(self, *args):
+    def run(self, *args):
         result = subprocess.run(
-            ["nsenter", f"--net=/proc/self/fd/{self.fd}", "tc", *map(str, args)],
+            ["nsenter", f"--net=/proc/self/fd/{self.fd}", *map(str, args)],
             pass_fds=(self.fd,), capture_output=True, text=True, check=True,
         )
         return result.stdout
+
+    def tc(self, *args):
+        return self.run("tc", *args)
+
+    def write_marker(self, profile, state):
+        temporary = self.marker.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"profile": profile, "namespace_inode": self.inode,
+                                         "state": state}, indent=2))
+        temporary.replace(self.marker)
 
     def roots(self):
         return [item for item in json.loads(self.tc("-s", "-j", "qdisc", "show", "dev", "eth0"))
@@ -97,19 +116,27 @@ class Network:
         self.marker.unlink()
 
     def apply(self, profile):
+        links = json.loads(self.run("ip", "-j", "link", "show"))
+        interfaces = [item["ifname"] for item in links if item["ifname"] != "lo"]
+        if interfaces != ["eth0"]:
+            raise ValueError("Only a single eth0 interface is supported; "
+                             f"found {', '.join(interfaces) or 'none'}. "
+                             "Multi-network containers require a separate egress policy")
         roots = self.roots()
         if self.owned(roots):
-            if json.loads(self.marker.read_text())["profile"] == profile:
+            marker = json.loads(self.marker.read_text())
+            if marker["profile"] == profile and marker.get("state", "active") == "active":
                 return
             self.clear()
             roots = self.roots()
         if len(roots) != 1 or roots[0]["kind"] != "noqueue":
             raise ValueError("Refusing to replace an existing egress policy")
-        created = False
+        # Record ownership before mutation. A killed apply remains recoverable;
+        # a pending marker must never make a partial tree look fully applied.
+        self.write_marker(profile, "pending")
         try:
             self.tc("qdisc", "add", "dev", "eth0", "root", "handle", HANDLE,
                     "htb", "default", "fffe")
-            created = True
             rate = f"{profile['uplink_mbps']}mbit"
             self.tc("class", "add", "dev", "eth0", "parent", HANDLE,
                     "classid", "7b00:1", "htb", "rate", rate, "ceil", rate, "burst", "128kb", "cburst", "128kb", "quantum", "1514")
@@ -132,13 +159,13 @@ class Network:
                         "match", "ip", "protocol", "6", "0xff",
                         "match", "ip", "dst", destination["cidr"],
                         "match", "ip", "sport", profile["port"], "0xffff", "flowid", classid)
-            self.marker.write_text(json.dumps({"profile": profile, "namespace_inode": self.inode}, indent=2))
+            self.write_marker(profile, "active")
         except BaseException:
-            if created:
-                roots = self.roots()
-                if len(roots) == 1 and roots[0]["kind"] == "htb" and roots[0]["handle"] == HANDLE:
-                    self.tc("qdisc", "del", "dev", "eth0", "root")
-            self.marker.unlink(missing_ok=True)
+            try:
+                self.clear()
+            except Exception as cleanup_error:
+                print(f"egress: rollback failed; ownership retained for retry: {error_detail(cleanup_error)}",
+                      file=sys.stderr)
             raise
 
     def close(self):
@@ -176,4 +203,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"egress: {error_detail(error)}", file=sys.stderr)
+        sys.exit(1)
