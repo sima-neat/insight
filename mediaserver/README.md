@@ -214,7 +214,7 @@ Profile errors and failed commands report their reason on standard error.
 
 `prune` removes this tool's markers, temporary files, and per-namespace lock files
 only after their namespace has no process/thread, pinned namespace descriptor,
-or named namespace mount. Live namespace state is retained. A global command
+or namespace mount visible to the host. Live namespace state is retained. A global command
 lock serializes pruning with apply/clear; the single global lock file remains.
 
 The native Linux CI check verifies paced delivery without changing response bytes,

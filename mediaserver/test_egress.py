@@ -337,8 +337,21 @@ def main():
     try:
         check_container(container)
         prune_check = prepare_prune_check(container) if args.image else None
+        if prune_check:
+            tool, marker, lock = prune_check
+            pid = subprocess.check_output(["docker", "inspect", "--format", "{{.State.Pid}}", container], text=True).strip()
+            with tempfile.TemporaryDirectory() as directory:
+                pin = Path(directory) / "namespace-pin"
+                pin.touch()
+                subprocess.run(["mount", "--bind", f"/proc/{pid}/ns/net", str(pin)], check=True)
+                try:
+                    subprocess.run(["docker", "rm", "-f", container], check=True)
+                    subprocess.run([sys.executable, tool, "prune"], check=True)
+                    assert marker.exists(), "Prune removed ownership for a pinned namespace mount"
+                finally:
+                    subprocess.run(["umount", str(pin)], check=True)
     finally:
-        if args.image:
+        if args.image and subprocess.run(["docker", "inspect", container], capture_output=True).returncode == 0:
             subprocess.run(["docker", "rm", "-f", container], check=True)
     if prune_check:
         tool, marker, lock = prune_check
@@ -349,7 +362,7 @@ def main():
                 break
             time.sleep(0.1)
         assert not marker.exists() and not lock.exists()
-        print("Prune retained live ownership and removed dead-namespace markers and locks")
+        print("Prune retained live and bind-mounted namespaces; removed dead-namespace markers and locks")
 
 
 if __name__ == "__main__":

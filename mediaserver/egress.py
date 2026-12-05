@@ -42,6 +42,10 @@ def prune():
     live = set()
     paths = list(Path("/proc").glob("[0-9]*/task/[0-9]*/ns/net"))
     paths += list(Path("/run/docker/netns").glob("*")) + list(Path("/run/netns").glob("*"))
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        if " - nsfs " in line:
+            mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4])
+            paths.append(Path(mount))
     for path in paths:
         try:
             live.add(path.stat().st_ino)
