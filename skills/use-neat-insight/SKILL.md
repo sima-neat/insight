@@ -129,10 +129,24 @@ curl -k https://127.0.0.1:9900/api/system/tools
 | --- | --- |
 | none | Return active channels only with compact stats. |
 | `all=1` | Include inactive channels, useful for checking configured UDP ports. |
-| `verbose=1` | Include diagnostics such as NAL type counts, payload type history, estimated sequence gaps, jitter estimate, malformed packet count, and recent errors. |
+| `verbose=1` | Include diagnostics such as NAL type counts, payload type history, estimated sequence gaps, jitter estimate, malformed packet count, socket receive buffer and overflow drops, and recent errors. |
 | `all=1&verbose=1` | Return the full diagnostic view for all vf channels. |
 
 Each channel includes top-level RTP identity fields, an `rtp` object, a `forwarding` object, a `media` object, a `webrtc` object, plus a `metadata` object for the UDP JSON ingest + DataChannel forwarding path. A healthy inbound H.264 stream should normally show increasing `rtp.packets_received`, nonzero `rtp.bitrate_bps`, `media.seen_sps`, `media.seen_pps`, and periodic `media.idr_count` growth. A healthy H.265 stream should also show `media.seen_vps` and periodic `media.keyframe_count` growth. A healthy JPEG stream (RTP payload type 26, RFC 2435) shows `media.codec` `JPEG` with `media.width`, `media.height`, `media.jpeg_type` and `media.jpeg_q` from each frame's first fragment, and, while a viewer is open, `forwarding.frames_forwarded` rising at the frame rate with `forwarding.frames_dropped_incomplete` flat; it has no parameter sets or keyframes. vf rebuilds each frame into a complete JPEG and sends it unchanged over the viewer's `jpeg` DataChannel (no host decode or encode), so `forwarding.packets_forwarded` counts the RTP packets of delivered frames, `frames_dropped_incomplete` counts frames that lost a packet or could not be rebuilt (reason in `diagnostics.recent_errors`), and `frames_dropped_backpressure` counts frames no viewer took because every viewer was behind. Metadata should show increasing `metadata.messages_received`. If it grows while `metadata.messages_forwarded` stays flat, inspect the correlation outcomes below before moving to the DataChannel.
+
+For H.264 and H.265, `forwarding` also counts frames while a viewer is attached: `frames_forwarded`, `frames_dropped_incomplete`, `keyframes_forwarded` and `keyframes_dropped_incomplete`, plus `frames_withheld_awaiting_keyframe` for H.265 frames held back after a loss until a random-access point. vf drops a frame that lost a packet before it arrived, and it numbers the packets it sends without gaps, so the browser reports no loss for these frames: they show here only. A browser decodes nothing until it gets a keyframe.
+
+### Keyframes that never arrive
+
+`keyframes_forwarded` staying `0` while `frames_forwarded` grows means the viewer shows no picture even though the browser reports packets arriving, no loss, and `frames_received` `0` with a growing PLI count. Look at how the keyframes were lost:
+
+| Signal | Meaning |
+| --- | --- |
+| `media.seen_sps` true, `media.idr_count` `0`, `keyframes_dropped_incomplete` rising | Each keyframe's parameter sets arrive, but its first fragment never does. |
+| `rtp.largest_packet_bytes` below the sender's packet size (Neat sends at most 1200 bytes; older senders 1400) | The network path drops full-size datagrams. A tunnel MTU of 1280 (CloudEx) loses every datagram above 1252 bytes of RTP. Lower the sender's RTP packet size. |
+| `diagnostics.socket_overflow_drops` rising (Linux only) | The kernel discarded datagrams because vf's receive buffer was full. `diagnostics.socket_receive_buffer_bytes` is the buffer the kernel granted, capped by `net.core.rmem_max`. |
+
+`rtp.largest_packet_bytes` counts the RTP packet, the UDP payload; IPv4 and UDP add 28 bytes on the wire.
 
 Examples:
 
@@ -286,7 +300,7 @@ and compare deltas, because every counter here is cumulative.
 | Step | Question | Field | Failing means |
 | --- | --- | --- | --- |
 | 1 | Is RTP reaching vf? | `rtp.packets_received` rising, channel `active` | Nothing arrived. Check app receiver host/port against `neat --json`, not vf. |
-| 2 | Is vf forwarding it? | `forwarding.packets_forwarded` rising with `rtp.packets_received` | vf is dropping. Check `diagnostics.estimated_sequence_gaps` and `diagnostics.malformed_packets`. |
+| 2 | Is vf forwarding it? | `forwarding.packets_forwarded` rising with `rtp.packets_received`, and for H.264/H.265 `forwarding.keyframes_forwarded` rising | vf is dropping. Check `diagnostics.estimated_sequence_gaps` and `diagnostics.malformed_packets`. If only keyframes are missing, see "Keyframes that never arrive". |
 | 3 | Is a viewer attached? | `forwarding.webrtc_track_attached` | No browser is bound to the channel. `forwarding.packets_dropped_no_track` counts what was discarded meanwhile. |
 | 4 | Is the browser receiving? | peer `browser.inbound_rtp.packets_received` rising | Transport problem between vf and the browser. Check the peer's ICE and connection states. |
 | 5 | Is the browser decoding? | `browser.inbound_rtp.frames_decoded` rising | Frames arrive but do not decode. Continue to step 6. |
