@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -188,4 +190,163 @@ func containsSubstring(values []string, substring string) bool {
 		}
 	}
 	return false
+}
+
+func withSSRC(t *testing.T, packets []testRTP, ssrc uint32) []testRTP {
+	t.Helper()
+	moved := make([]testRTP, 0, len(packets))
+	for _, pkt := range packets {
+		clone := *pkt.packet
+		clone.SSRC = ssrc
+		raw, err := clone.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved = append(moved, testRTP{packet: &clone, raw: raw})
+	}
+	return moved
+}
+
+func requireKeyframes(t *testing.T, forwarding ForwardingSnapshot, forwarded, dropped uint64) {
+	t.Helper()
+	if forwarding.KeyframesForwarded == nil || *forwarding.KeyframesForwarded != forwarded ||
+		forwarding.KeyframesDroppedIncomplete == nil || *forwarding.KeyframesDroppedIncomplete != dropped {
+		t.Fatalf("expected %d keyframes forwarded and %d dropped: %#v", forwarded, dropped, forwarding)
+	}
+}
+
+// A duplicate of a forwarded keyframe's packet arrives after its marker. It is
+// no loss, and the frame after it is intact.
+func TestLateDuplicateIsNotReportedAsALostKeyframe(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	stream := &testH264Stream{t: t, sequence: 100}
+	stream.keyframe(9000)
+	keyframeSPS := stream.packets[0]
+	stream.packets = append(stream.packets, keyframeSPS)
+	stream.delta(12000)
+	ingestAndForward(channel, media, stream.packets, 1<<16)
+
+	snapshot := channel.Stats.Snapshot(true, true, time.Now())
+	if snapshot.Forwarding.FramesForwarded != 2 || snapshot.Forwarding.FramesDroppedIncomplete != 0 {
+		t.Fatalf("expected both frames forwarded and none dropped: %#v", snapshot.Forwarding)
+	}
+	requireKeyframes(t, snapshot.Forwarding, 1, 0)
+	if len(snapshot.Diagnostics.RecentErrors) != 0 {
+		t.Fatalf("expected no errors for a duplicate: %v", snapshot.Diagnostics.RecentErrors)
+	}
+}
+
+// The keyframe's marker fragment overtakes the fragment before it. The keyframe
+// is dropped once, and the late fragment does not count it a second time.
+func TestReorderedKeyframeFragmentIsCountedOnce(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	stream := &testH264Stream{t: t, sequence: 100}
+	stream.keyframe(9000)
+	stream.delta(12000)
+	packets := stream.packets
+	packets[3], packets[4] = packets[4], packets[3]
+	ingestAndForward(channel, media, packets, 1<<16)
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesForwarded != 1 || forwarding.FramesDroppedIncomplete != 1 {
+		t.Fatalf("expected the reordered keyframe dropped once and the delta forwarded: %#v", forwarding)
+	}
+	requireKeyframes(t, forwarding, 0, 1)
+}
+
+// With config-interval=1, parameter sets come at most once per second, so a
+// keyframe may carry none. Its surviving fragments still name the IDR.
+func TestLostIDRWithoutParameterSetsIsReportedAsAKeyframe(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	stream := &testH264Stream{t: t, sequence: 10}
+	stream.delta(6000)
+	stream.sequence++ // the IDR's first fragment is lost
+	stream.add(9000, false, fuAFragment(0x05, 200))
+	stream.add(9000, true, fuAFragment(0x45, 200))
+	ingestAndForward(channel, media, stream.packets, 1<<16)
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	requireKeyframes(t, forwarding, 0, 1)
+}
+
+// A sender may repeat parameter sets in front of frames that are not IDRs. The
+// browser cannot start decoding from those, so they are not keyframes.
+func TestParameterSetsWithoutAnIDRAreNotAForwardedKeyframe(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	stream := &testH264Stream{t: t, sequence: 10}
+	stream.add(9000, false, []byte{0x67, 0x42, 0xe0, 0x1f})
+	stream.add(9000, false, []byte{0x68, 0xce, 0x38, 0x80})
+	stream.add(9000, true, []byte{0x41, 0x9a, 0x9a})
+	ingestAndForward(channel, media, stream.packets, 1<<16)
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesForwarded != 1 {
+		t.Fatalf("expected the frame forwarded: %#v", forwarding)
+	}
+	requireKeyframes(t, forwarding, 0, 0)
+}
+
+// A viewer joining mid-group waits for the next IRAP without any loss: those
+// frames are not reported as held back after a loss.
+func TestH265ViewerJoiningMidGroupWithholdsNoFramesAfterLoss(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH265)
+	media.track.bindingCount.Store(0)
+	forwarder := newRTPForwarder()
+	send := func(pkt testRTP) {
+		channel.Stats.RecordRTPPacket(pkt.packet, len(pkt.raw), nil)
+		forwarder.forward(channel, media, pkt.packet, pkt.raw, nil)
+	}
+	send(testRTPPacket(t, 10, 9000, true, []byte{0x26, 0x01})) // IRAP, no viewer yet
+	send(testRTPPacket(t, 11, 12000, true, []byte{0x02, 0x01}))
+	media.track.bindingCount.Store(1)
+	send(testRTPPacket(t, 12, 15000, true, []byte{0x02, 0x01}))
+	send(testRTPPacket(t, 13, 18000, true, []byte{0x02, 0x01}))
+	send(testRTPPacket(t, 14, 21000, true, []byte{0x26, 0x01}))
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+		forwarding.FramesForwarded != 1 {
+		t.Fatalf("expected only the IRAP forwarded and nothing reported lost: %#v", forwarding)
+	}
+}
+
+// A channel outlives its senders. When a new sender's keyframes are all lost,
+// a previous sender's forwarded keyframes and full-size packets must not hide it.
+func TestNewSenderRestartsFrameCountersAndLargestPacket(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	ingestAndForward(channel, media, newTestH264GOPs(t, 2, 3), 1<<16)
+	ingestAndForward(channel, media, withSSRC(t, newTestH264GOPs(t, 2, 3), 1234), testPathMTULimit-1)
+
+	snapshot := channel.Stats.Snapshot(false, true, time.Now())
+	requireKeyframes(t, snapshot.Forwarding, 0, 2)
+	if snapshot.Forwarding.FramesForwarded != 6 {
+		t.Fatalf("expected only the new sender's frames: %#v", snapshot.Forwarding)
+	}
+	if snapshot.RTP.LargestPacketBytes >= testPathMTULimit {
+		t.Fatalf("expected the previous sender's largest packet forgotten, got %d", snapshot.RTP.LargestPacketBytes)
+	}
+}
+
+func TestLargestPacketIgnoresNonVideoDatagrams(t *testing.T) {
+	stats := NewIngestStats(0, 9000, 9100)
+	stray := testRTPPacketForCodec(t, 7, 1, 1, true, make([]byte, 1388))
+	stats.RecordRTPPacket(stray.packet, len(stray.raw), nil)
+	video := testRTPPacketForCodec(t, h264RTPPayloadType, 1, 9000, true, []byte{0x41, 0x9a})
+	stats.RecordRTPPacket(video.packet, len(video.raw), nil)
+
+	if largest := stats.Snapshot(false, false, time.Now()).RTP.LargestPacketBytes; largest != len(video.raw) {
+		t.Fatalf("expected the largest video packet, %d bytes, got %d", len(video.raw), largest)
+	}
+}
+
+func TestRepeatedKeyframeLossTakesOneRecentError(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	channel.Stats.RecordMetadataSendError(errors.New("metadata channel closed"))
+	ingestAndForward(channel, media, newTestH264GOPs(t, 12, 1), testPathMTULimit-1)
+
+	errs := channel.Stats.Snapshot(true, true, time.Now()).Diagnostics.RecentErrors
+	if len(errs) != 2 || !strings.Contains(errs[0], "metadata channel closed") ||
+		!strings.Contains(errs[1], "keyframe dropped") || !strings.Contains(errs[1], "12 times in a row") {
+		t.Fatalf("expected the metadata error kept and one collapsed keyframe error: %v", errs)
+	}
 }

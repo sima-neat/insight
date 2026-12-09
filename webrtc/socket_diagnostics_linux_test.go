@@ -36,30 +36,57 @@ func TestRTPSocketReportsDatagramsTheKernelDropped(t *testing.T) {
 	}
 
 	// The kernel stamps the count on a datagram as it queues it, so the ones
-	// queued before the buffer filled carry none: drain them, then read one
-	// sent after the drops.
+	// queued before the buffer filled carry none. Keep sending and reading until
+	// a datagram sent after the drops arrives; nothing here depends on timing.
 	buf := make([]byte, 4096)
 	control := make([]byte, rtpSocketControlBytes)
-	if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	for {
-		if _, _, _, _, err := readRTPDatagram(conn, buf, control); err != nil {
-			break
+	for attempt := 0; attempt < 1000; attempt++ {
+		if _, err := sender.Write(datagram); err != nil {
+			t.Fatal(err)
+		}
+		n, _, drops, haveDrops, err := readRTPDatagram(conn, buf, control)
+		if err != nil || n != len(datagram) {
+			t.Fatalf("read %d bytes: %v", n, err)
+		}
+		if haveDrops {
+			if drops == 0 {
+				t.Fatal("expected the kernel to report a nonzero drop count")
+			}
+			return
 		}
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	t.Fatal("expected the kernel to report dropped datagrams")
+}
+
+func TestRTPSocketReportsTheReceiveBufferItGranted(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sender.Write(datagram); err != nil {
+	defer conn.Close()
+	// Below the default net.core.rmem_max, so the kernel grants it whole.
+	const requested = 65536
+	if err := conn.SetReadBuffer(requested); err != nil {
 		t.Fatal(err)
 	}
-	n, _, drops, haveDrops, err := readRTPDatagram(conn, buf, control)
-	if err != nil || n != len(datagram) {
-		t.Fatalf("read %d bytes: %v", n, err)
+	if granted := prepareRTPSocket(conn).receiveBufferBytes; granted != requested {
+		t.Fatalf("expected the %d-byte buffer the kernel granted, got %d", requested, granted)
 	}
-	if !haveDrops || drops == 0 {
-		t.Fatalf("expected the kernel to report dropped datagrams, got %d (reported: %v)", drops, haveDrops)
+}
+
+func TestSocketDropCountSurvivesKernelWraparound(t *testing.T) {
+	var diagnostics socketDiagnostics
+	if !diagnostics.recordKernelDrops(0xfffffffe) || diagnostics.overflowDrops != 0xfffffffe {
+		t.Fatalf("unexpected count: %d", diagnostics.overflowDrops)
+	}
+	if diagnostics.recordKernelDrops(0xfffffffe) {
+		t.Fatal("an unchanged count must not be reported as new drops")
+	}
+	if !diagnostics.recordKernelDrops(1) || diagnostics.overflowDrops != 0x100000001 {
+		t.Fatalf("expected the count to keep rising across the wrap, got %d", diagnostics.overflowDrops)
 	}
 }
 

@@ -134,6 +134,10 @@ type IngestStats struct {
 	nextPeerID uint64
 
 	recentErrors []string
+	// The newest entry's message and how many times it repeated in a row, so a
+	// steady failure takes one entry instead of pushing the others out.
+	lastRecentError        string
+	lastRecentErrorRepeats int
 }
 
 type IngestStatsResponse struct {
@@ -166,9 +170,9 @@ type RTPIngestSnapshot struct {
 	PacketRatePPS      float64 `json:"packet_rate_pps"`
 	LastSequenceNumber uint16  `json:"last_sequence_number,omitempty"`
 	LastTimestamp      uint32  `json:"last_timestamp,omitempty"`
-	// The largest RTP packet (UDP payload) received; IPv4 and UDP add 28 bytes
-	// on the wire. Below the sender's packet size, the path to Insight drops
-	// full-size datagrams.
+	// The largest video RTP packet (UDP payload) received from the current
+	// sender and codec; IPv4 and UDP add 28 bytes on the wire. Below the
+	// sender's packet size, the path to Insight drops full-size datagrams.
 	LargestPacketBytes int `json:"largest_packet_bytes"`
 }
 
@@ -186,12 +190,18 @@ type ForwardingSnapshot struct {
 	FramesForwarded         uint64 `json:"frames_forwarded"`
 	FramesDroppedIncomplete uint64 `json:"frames_dropped_incomplete"`
 	// H.265 only: intact frames held back after a loss until a random-access
-	// point restores the stream.
+	// point restores the stream. Frames held while a viewer joins mid-group are
+	// not counted.
 	FramesWithheldAwaitingKeyframe uint64 `json:"frames_withheld_awaiting_keyframe,omitempty"`
 	// H.264 and H.265 only. A browser decodes nothing until a keyframe arrives,
-	// so keyframes_forwarded staying 0 while frames_forwarded grows means no
-	// picture. A dropped keyframe is recognized by its parameter sets, which
-	// are small enough to survive when its full-size fragments are lost.
+	// so keyframes_forwarded staying 0 means no picture: for H.264 while
+	// frames_forwarded grows, for H.265 while frames_withheld_awaiting_keyframe
+	// grows. A forwarded keyframe carries its IDR or IRAP picture complete. A
+	// dropped one is recognized by any surviving fragment of that picture or by
+	// its parameter sets, which are small enough to survive when its full-size
+	// fragments are lost. These counts, frames_forwarded and
+	// frames_dropped_incomplete restart when the codec or the sender's SSRC
+	// changes.
 	KeyframesForwarded         *uint64 `json:"keyframes_forwarded,omitempty"`
 	KeyframesDroppedIncomplete *uint64 `json:"keyframes_dropped_incomplete,omitempty"`
 	// JPEG only: frames no viewer took because every viewer was behind.
@@ -282,10 +292,13 @@ type DiagnosticsSnapshot struct {
 	EstimatedJitterMS      float64           `json:"estimated_jitter_ms"`
 	MalformedPackets       uint64            `json:"malformed_packets"`
 	// The RTP socket's receive buffer as the kernel granted it, which caps the
-	// request at net.core.rmem_max.
+	// request at net.core.rmem_max. (Linux's SO_RCVBUF reports twice this, to
+	// cover its bookkeeping; this is the halved value.)
 	SocketReceiveBufferBytes int `json:"socket_receive_buffer_bytes,omitempty"`
-	// Datagrams the kernel discarded because the receive buffer was full, so
-	// vf never read them. Linux only; absent where the platform cannot report it.
+	// Datagrams the kernel discarded on the RTP socket, so vf never read them:
+	// almost always because the receive buffer was full (it also counts the
+	// rare datagram failing its UDP checksum). Linux only; absent where the
+	// platform cannot report it.
 	SocketOverflowDrops *uint64  `json:"socket_overflow_drops,omitempty"`
 	RecentErrors        []string `json:"recent_errors,omitempty"`
 }
@@ -323,9 +336,6 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 
 	s.packetsReceived++
 	s.bytesReceived += uint64(packetBytes)
-	if packetBytes > s.largestPacketBytes {
-		s.largestPacketBytes = packetBytes
-	}
 	s.payloadTypesSeen[pkt.PayloadType]++
 	codec := videoCodecForPayloadType(pkt.PayloadType)
 	s.updateSample(packetBytes, now)
@@ -339,8 +349,14 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 	s.updateJitter(pkt, now)
 	if s.mediaCodec != videoCodecUnknown && codec != s.mediaCodec {
 		s.resetMediaDiagnostics()
+	} else if s.mediaCodec != videoCodecUnknown && pkt.SSRC != previousSSRC {
+		// A new sender: what the previous one delivered says nothing about it.
+		s.resetFrameDiagnostics()
 	}
 	s.mediaCodec = codec
+	if packetBytes > s.largestPacketBytes {
+		s.largestPacketBytes = packetBytes
+	}
 	switch codec {
 	case videoCodecH264:
 		s.updateH264Media(pkt.Payload, now)
@@ -812,6 +828,20 @@ func (s *IngestStats) resetMediaDiagnostics() {
 	s.haveJPEGHeader = false
 	clear(s.nalTypeCounts)
 	clear(s.packetizationModesSeen)
+	s.resetFrameDiagnostics()
+}
+
+// resetFrameDiagnostics forgets the frame counts and packet size of the
+// previous codec or sender. A channel outlives its senders, and these are read
+// against absolute values (keyframes_forwarded staying 0, largest_packet_bytes
+// below the sender's packet size), which a previous sender's history would mask.
+func (s *IngestStats) resetFrameDiagnostics() {
+	s.framesForwarded = 0
+	s.framesDroppedIncomplete = 0
+	s.framesWithheldAwaitingKeyframe = 0
+	s.keyframesForwarded = 0
+	s.keyframesDroppedIncomplete = 0
+	s.largestPacketBytes = 0
 }
 
 func (s *IngestStats) snapshotWebRTC() WebRTCSnapshot {
@@ -830,7 +860,15 @@ func (s *IngestStats) addRecentErrorLocked(message string) {
 	if message == "" {
 		return
 	}
-	s.recentErrors = append(s.recentErrors, fmt.Sprintf("%s %s", time.Now().UTC().Format(time.RFC3339Nano), message))
+	stamped := fmt.Sprintf("%s %s", time.Now().UTC().Format(time.RFC3339Nano), message)
+	if len(s.recentErrors) > 0 && message == s.lastRecentError {
+		s.lastRecentErrorRepeats++
+		s.recentErrors[len(s.recentErrors)-1] = fmt.Sprintf("%s (%d times in a row)", stamped, s.lastRecentErrorRepeats)
+		return
+	}
+	s.lastRecentError = message
+	s.lastRecentErrorRepeats = 1
+	s.recentErrors = append(s.recentErrors, stamped)
 	if len(s.recentErrors) > maxRecentErrors {
 		s.recentErrors = s.recentErrors[len(s.recentErrors)-maxRecentErrors:]
 	}

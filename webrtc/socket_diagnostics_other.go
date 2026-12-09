@@ -10,7 +10,7 @@ func prepareRTPSocket(conn *net.UDPConn) socketDiagnostics {
 	return socketDiagnostics{}
 }
 
-func readRTPDatagram(conn *net.UDPConn, buf, control []byte) (n int, from net.Addr, drops uint64, haveDrops bool, err error) {
+func readRTPDatagram(conn *net.UDPConn, buf, control []byte) (n int, from net.Addr, drops uint32, haveDrops bool, err error) {
 	n, from, err = conn.ReadFrom(buf)
 	return n, from, 0, false, err
 }

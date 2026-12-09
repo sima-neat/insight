@@ -292,7 +292,9 @@ type rtpAccessUnit struct {
 // the one this packet's marker closed.
 type accessUnitOutcome struct {
 	ready bool
-	// The closed unit (forwarded or not) opens a group of pictures.
+	// The closed unit opens a group of pictures. A forwarded unit counts only
+	// when it carries a random-access picture; a dropped one also counts when
+	// only its parameter sets survived.
 	keyframe bool
 	dropped  accessUnitDrop
 
@@ -306,7 +308,8 @@ const (
 	accessUnitNotDropped accessUnitDrop = iota
 	// The unit lost packets before it reached Insight.
 	accessUnitDroppedIncomplete
-	// The unit is intact, but H.265 recovery waits for a random-access point.
+	// The unit is intact, but H.265 recovery waits for a random-access point
+	// after a loss.
 	accessUnitWithheldAwaitingKeyframe
 )
 
@@ -322,9 +325,17 @@ type rtpAccessUnitBuffer struct {
 	discontinuity              bool
 	sequenceBreak              bool
 	randomAccess               bool
-	keyframe                   bool
+	keyframePicture            bool
+	parameterSets              bool
 	waitingForH265RandomAccess bool
-	active                     bool
+	// The recovery gate closed because a unit was lost, not because forwarding
+	// (re)started mid-group. Only frames withheld after a loss are counted.
+	waitingAfterLoss bool
+	active           bool
+	// The unit the last marker closed, to recognize its packets arriving late.
+	lastClosedSSRC      uint32
+	lastClosedTimestamp uint32
+	haveLastClosed      bool
 }
 
 func newRTPAccessUnitBuffer() *rtpAccessUnitBuffer {
@@ -347,6 +358,18 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 		return rtpAccessUnit{}, outcome
 	}
 
+	// A packet of the unit the last marker closed, arriving after that marker:
+	// a duplicate or a reordered fragment. It is behind the expected sequence
+	// number, so it opens no unit and moves no sequence baseline; otherwise the
+	// stream would look broken twice and the late packet would surface as a
+	// phantom lost frame.
+	if b.haveLastClosed && b.haveSequence && pkt.SSRC == b.sequenceSSRC &&
+		pkt.SSRC == b.lastClosedSSRC && pkt.Timestamp == b.lastClosedTimestamp &&
+		!(b.active && pkt.Timestamp == b.timestamp) &&
+		int16(pkt.SequenceNumber-b.nextSequence) < 0 {
+		return rtpAccessUnit{}, outcome
+	}
+
 	startsAccessUnit, randomAccess := rtpPacketState(pkt)
 	// An SSRC change is a new sender, not loss from the current one. It carries
 	// no sequence baseline to compare against, and any unfinished access unit it
@@ -362,7 +385,7 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	if newAccessUnit {
 		if b.active {
 			outcome.abandoned = true
-			outcome.abandonedKeyframe = b.keyframe
+			outcome.abandonedKeyframe = b.keyframePicture || b.parameterSets
 		}
 		b.packets = b.packets[:0]
 		b.ssrc = pkt.SSRC
@@ -371,7 +394,8 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 		b.complete = startsAccessUnit
 		b.discontinuity = (b.active && sameSource) || sequenceDiscontinuity
 		b.randomAccess = randomAccess
-		b.keyframe = false
+		b.keyframePicture = false
+		b.parameterSets = false
 		b.active = true
 	} else if sequenceDiscontinuity {
 		b.complete = false
@@ -379,11 +403,13 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	}
 	b.packets = append(b.packets, raw)
 	b.randomAccess = b.randomAccess || randomAccess
-	b.keyframe = b.keyframe || rtpPacketCarriesKeyframe(pkt)
+	picture, parameterSets := rtpPacketKeyframeEvidence(pkt)
+	b.keyframePicture = b.keyframePicture || picture
+	b.parameterSets = b.parameterSets || parameterSets
 	if !pkt.Marker {
 		return rtpAccessUnit{}, outcome
 	}
-	outcome.keyframe = b.keyframe
+	outcome.keyframe = b.keyframePicture || b.parameterSets
 
 	accessUnit := rtpAccessUnit{
 		packets:   b.packets,
@@ -394,10 +420,15 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	complete := b.complete
 	discontinuity := b.discontinuity
 	randomAccess = b.randomAccess
+	keyframePicture := b.keyframePicture
 	b.packets = b.packets[:0]
 	b.active = false
+	b.lastClosedSSRC = b.ssrc
+	b.lastClosedTimestamp = b.timestamp
+	b.haveLastClosed = true
 	if accessUnitCodec == videoCodecH265 && (discontinuity || !complete) {
 		b.waitingForH265RandomAccess = true
+		b.waitingAfterLoss = true
 	}
 	// A sequence gap is the only evidence that an access unit lost its opening
 	// packets: RTP marks the end of an access unit, never the start, so a unit
@@ -411,14 +442,18 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	}
 	if randomAccess {
 		b.waitingForH265RandomAccess = false
+		b.waitingAfterLoss = false
 	}
 	if accessUnitCodec == videoCodecH265 && b.waitingForH265RandomAccess {
-		outcome.dropped = accessUnitWithheldAwaitingKeyframe
+		if b.waitingAfterLoss {
+			outcome.dropped = accessUnitWithheldAwaitingKeyframe
+		}
 		return rtpAccessUnit{}, outcome
 	}
 	accessUnit.afterSequenceBreak = b.sequenceBreak
 	b.sequenceBreak = false
 	outcome.ready = true
+	outcome.keyframe = keyframePicture
 	return accessUnit, outcome
 }
 
@@ -450,28 +485,34 @@ func rtpPacketState(pkt *rtp.Packet) (startsAccessUnit bool, randomAccess bool) 
 	}
 }
 
-// Reports whether pkt carries a keyframe's random-access picture or the
-// parameter sets a sender repeats in front of one. Parameter sets count because
-// they are what survives when the picture's full-size fragments are lost, so
-// they are the only evidence that a dropped unit was a keyframe. Diagnostics
-// only: forwarding decisions use rtpPacketState.
-func rtpPacketCarriesKeyframe(pkt *rtp.Packet) bool {
+// Reports what in pkt marks a keyframe: a fragment of its random-access picture
+// (IDR for H.264, IRAP for H.265; any fragment, since each names its NAL type),
+// or the parameter sets a sender repeats in front of one. Parameter sets are
+// what survives when the picture's full-size fragments are lost, so they are
+// the only evidence that such a dropped unit was a keyframe; they never make a
+// forwarded unit one. Diagnostics only: forwarding decisions use rtpPacketState.
+func rtpPacketKeyframeEvidence(pkt *rtp.Packet) (picture bool, parameterSets bool) {
 	switch videoCodecForPayloadType(pkt.PayloadType) {
 	case videoCodecH264:
 		for _, observation := range parseH264NALObservations(pkt.Payload) {
-			if observation.Type == 7 || observation.Type == 8 || (observation.Type == 5 && observation.Start) {
-				return true
+			switch observation.Type {
+			case 5:
+				picture = true
+			case 7, 8:
+				parameterSets = true
 			}
 		}
 	case videoCodecH265:
 		for _, observation := range parseH265NALObservations(pkt.Payload) {
-			if (observation.Type >= 32 && observation.Type <= 34) ||
-				(observation.Start && observation.Type >= 16 && observation.Type <= 23) {
-				return true
+			switch {
+			case observation.Type >= 16 && observation.Type <= 23:
+				picture = true
+			case observation.Type >= 32 && observation.Type <= 34:
+				parameterSets = true
 			}
 		}
 	}
-	return false
+	return picture, parameterSets
 }
 
 func newRTPForwarder() *rtpForwarder {
@@ -542,8 +583,10 @@ func (f *rtpForwarder) forward(ch *Channel, media *channelMedia, pkt *rtp.Packet
 		accessUnit.timestamp, accessUnit.ssrc, accessUnit.afterSequenceBreak, frameAt,
 	)
 	frameForwarded := false
+	allPacketsWritten := true
 	if jpegFrame != nil {
 		frameForwarded = sendJPEGFrame(ch, frameTimestamp, jpegFrame)
+		allPacketsWritten = frameForwarded
 		if frameForwarded {
 			ch.Stats.RecordJPEGFrameForwarded(len(accessUnit.packets), len(jpegFrame))
 		}
@@ -553,11 +596,13 @@ func (f *rtpForwarder) forward(ch *Channel, media *channelMedia, pkt *rtp.Packet
 			if err != nil {
 				ch.Stats.RecordMalformedPacket(len(rawPacket), remoteAddr, err)
 				log.Println("❌ RTP packet rewrite error:", err)
+				allPacketsWritten = false
 				continue
 			}
 			if _, err := media.track.Write(packetToWrite); err != nil && err != io.ErrClosedPipe {
 				ch.Stats.RecordWriteError(err)
 				log.Println("❌ Write error:", err)
+				allPacketsWritten = false
 				continue
 			}
 			ch.Stats.RecordForwarded(len(packetToWrite))
@@ -565,7 +610,9 @@ func (f *rtpForwarder) forward(ch *Channel, media *channelMedia, pkt *rtp.Packet
 		}
 	}
 	if frameForwarded && media.codec != videoCodecJPEG {
-		ch.Stats.RecordVideoFrameForwarded(outcome.keyframe)
+		// A keyframe missing packets cannot start decoding, so it is not counted
+		// as one.
+		ch.Stats.RecordVideoFrameForwarded(outcome.keyframe && allPacketsWritten)
 	}
 	if frameForwarded {
 		for _, metadata := range ch.MetadataSync.addVideoFrame(
@@ -1163,8 +1210,7 @@ func startUDPListener(ch *Channel) {
 			log.Println("RTP read error:", err)
 			continue
 		}
-		if haveDrops && drops != socket.overflowDrops {
-			socket.overflowDrops = drops
+		if haveDrops && socket.recordKernelDrops(drops) {
 			ch.Stats.RecordSocketDiagnostics(socket)
 		}
 
