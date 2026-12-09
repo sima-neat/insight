@@ -350,3 +350,48 @@ func TestRepeatedKeyframeLossTakesOneRecentError(t *testing.T) {
 		t.Fatalf("expected the metadata error kept and one collapsed keyframe error: %v", errs)
 	}
 }
+
+// A new sender interrupts the previous one mid-keyframe. That unfinished
+// keyframe was the previous sender's, not a loss on the new one.
+func TestNewSenderDoesNotInheritThePreviousSendersUnfinishedFrame(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH264)
+	old := &testH264Stream{t: t, sequence: 10}
+	old.add(9000, false, []byte{0x67, 0x42, 0xe0, 0x1f})
+	old.add(9000, false, fuAFragment(0x85, 200))
+	replacement := &testH264Stream{t: t, sequence: 500}
+	replacement.keyframe(30000)
+	packets := append(old.packets, withSSRC(t, replacement.packets, 1234)...)
+	ingestAndForward(channel, media, packets, 1<<16)
+
+	snapshot := channel.Stats.Snapshot(true, true, time.Now())
+	if snapshot.Forwarding.FramesForwarded != 1 || snapshot.Forwarding.FramesDroppedIncomplete != 0 {
+		t.Fatalf("expected the new sender's keyframe forwarded and nothing dropped: %#v", snapshot.Forwarding)
+	}
+	requireKeyframes(t, snapshot.Forwarding, 1, 0)
+	if len(snapshot.Diagnostics.RecentErrors) != 0 {
+		t.Fatalf("expected no errors for the new sender: %v", snapshot.Diagnostics.RecentErrors)
+	}
+}
+
+// A gap while no viewer is attached affects no viewer: one joining before the
+// next IRAP waits for it as any viewer joining mid-group does.
+func TestH265LossBeforeAViewerJoinsIsNotReportedAsWithheld(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH265)
+	media.track.bindingCount.Store(0)
+	forwarder := newRTPForwarder()
+	send := func(pkt testRTP) {
+		channel.Stats.RecordRTPPacket(pkt.packet, len(pkt.raw), nil)
+		forwarder.forward(channel, media, pkt.packet, pkt.raw, nil)
+	}
+	send(testRTPPacket(t, 10, 9000, true, []byte{0x26, 0x01}))  // IRAP, no viewer yet
+	send(testRTPPacket(t, 12, 12000, true, []byte{0x02, 0x01})) // after a gap, no viewer yet
+	media.track.bindingCount.Store(1)
+	send(testRTPPacket(t, 13, 15000, true, []byte{0x02, 0x01}))
+	send(testRTPPacket(t, 14, 18000, true, []byte{0x26, 0x01}))
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+		forwarding.FramesForwarded != 1 {
+		t.Fatalf("expected the viewer to see only the IRAP and no loss: %#v", forwarding)
+	}
+}

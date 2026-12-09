@@ -342,8 +342,18 @@ func newRTPAccessUnitBuffer() *rtpAccessUnitBuffer {
 	return &rtpAccessUnitBuffer{waitingForH265RandomAccess: true}
 }
 
+// resetH265Recovery makes forwarding wait for the next random-access point, as
+// a viewer joining mid-group must. That wait is not loss, so it also forgets a
+// loss the new viewer never saw.
 func (b *rtpAccessUnitBuffer) resetH265Recovery() {
 	b.waitingForH265RandomAccess = true
+	b.waitingAfterLoss = false
+}
+
+// forgetLoss drops the attribution of the current wait to a loss. Loss while
+// no viewer is attached affects no viewer.
+func (b *rtpAccessUnitBuffer) forgetLoss() {
+	b.waitingAfterLoss = false
 }
 
 func (b *rtpAccessUnitBuffer) accept(pkt *rtp.Packet, raw []byte) (rtpAccessUnit, bool) {
@@ -383,7 +393,9 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 
 	newAccessUnit := !b.active || pkt.SSRC != b.ssrc || pkt.Timestamp != b.timestamp
 	if newAccessUnit {
-		if b.active {
+		// Only the same sender's unfinished unit is its loss; one interrupted by
+		// a new SSRC belonged to the previous sender, whose counts are gone.
+		if b.active && pkt.SSRC == b.ssrc {
 			outcome.abandoned = true
 			outcome.abandonedKeyframe = b.keyframePicture || b.parameterSets
 		}
@@ -554,6 +566,7 @@ func (f *rtpForwarder) forward(ch *Channel, media *channelMedia, pkt *rtp.Packet
 	// discarded traffic by most of the stream.
 	if !ch.hasViewers(media) {
 		ch.Stats.RecordDroppedNoTrack()
+		f.accessUnitBuffer.forgetLoss()
 		if ready {
 			f.accessUnitBuffer.resetH265Recovery()
 		}
