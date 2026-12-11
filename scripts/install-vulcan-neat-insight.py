@@ -14,17 +14,21 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-import venv
 from pathlib import Path
 
 
 DEFAULT_VENV_DIR = Path.home() / ".simaai" / "neat-insight" / "venv"
 MANIFEST_NAME = "neat_insight_vulcan_manifest.json"
+MIN_PYTHON = (3, 10)
+PYTHON_CANDIDATES = ("python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3")
+# sima-cli may run the installer without Homebrew on PATH.
+EXTRA_PYTHON_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
 def _venv_python(venv_dir: Path) -> Path:
@@ -33,11 +37,46 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+def _python_version(python_bin: str | Path) -> tuple[int, int] | None:
+    try:
+        result = subprocess.run(
+            [str(python_bin), "-c", "import sys; print(*sys.version_info[:2])"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        major, minor = result.stdout.split()
+        return int(major), int(minor)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+
+
+def _find_python() -> str:
+    if sys.version_info[:2] >= MIN_PYTHON:
+        return sys.executable
+    for name in PYTHON_CANDIDATES:
+        for candidate in (shutil.which(name), *(Path(directory) / name for directory in EXTRA_PYTHON_DIRS)):
+            version = _python_version(candidate) if candidate else None
+            if version and version >= MIN_PYTHON:
+                return str(candidate)
+    found = ".".join(str(part) for part in sys.version_info[:2])
+    raise RuntimeError(
+        f"neat-insight needs Python 3.10 or newer, but this installer runs on Python {found} "
+        f"({sys.executable}) and no Python 3.10 or newer was found. "
+        "Install one (on macOS: brew install python@3.11) and rerun the installation."
+    )
+
+
 def _ensure_venv(venv_dir: Path) -> Path:
     python_bin = _venv_python(venv_dir)
-    if not python_bin.exists():
-        venv_dir.parent.mkdir(parents=True, exist_ok=True)
-        venv.EnvBuilder(with_pip=True).create(str(venv_dir))
+    if python_bin.exists():
+        version = _python_version(python_bin)
+        if version and version >= MIN_PYTHON:
+            return python_bin
+        print(f"Rebuilding {venv_dir}: its Python is older than 3.10 or does not run.")
+        shutil.rmtree(venv_dir)
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([_find_python(), "-m", "venv", str(venv_dir)], check=True)
     return python_bin
 
 
