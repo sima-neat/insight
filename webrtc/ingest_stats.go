@@ -61,9 +61,16 @@ type IngestStats struct {
 	writeErrors      uint64
 	malformedPackets uint64
 
-	jpegFramesForwarded           uint64
-	jpegFramesDroppedIncomplete   uint64
-	jpegFramesDroppedBackpressure uint64
+	framesForwarded                uint64
+	framesDroppedIncomplete        uint64
+	framesWithheldAwaitingKeyframe uint64
+	keyframesForwarded             uint64
+	keyframesDroppedIncomplete     uint64
+	jpegFramesDroppedBackpressure  uint64
+
+	largestPacketBytes int
+
+	socket socketDiagnostics
 
 	ssrc             uint32
 	payloadType      uint8
@@ -127,6 +134,10 @@ type IngestStats struct {
 	nextPeerID uint64
 
 	recentErrors []string
+	// The newest entry's message and how many times it repeated in a row, so a
+	// steady failure takes one entry instead of pushing the others out.
+	lastRecentError        string
+	lastRecentErrorRepeats int
 }
 
 type IngestStatsResponse struct {
@@ -159,6 +170,10 @@ type RTPIngestSnapshot struct {
 	PacketRatePPS      float64 `json:"packet_rate_pps"`
 	LastSequenceNumber uint16  `json:"last_sequence_number,omitempty"`
 	LastTimestamp      uint32  `json:"last_timestamp,omitempty"`
+	// The largest video RTP packet (UDP payload) received from the current
+	// sender and codec; IPv4 and UDP add 28 bytes on the wire. Below the
+	// sender's packet size, the path to Insight drops full-size datagrams.
+	LargestPacketBytes int `json:"largest_packet_bytes"`
 }
 
 type ForwardingSnapshot struct {
@@ -168,9 +183,28 @@ type ForwardingSnapshot struct {
 	PacketsDroppedNoTrack uint64 `json:"packets_dropped_no_track"`
 	WriteErrors           uint64 `json:"write_errors"`
 
-	// JPEG channels relay whole frames, so their outcomes are counted per frame.
-	FramesForwarded           uint64 `json:"frames_forwarded,omitempty"`
-	FramesDroppedIncomplete   uint64 `json:"frames_dropped_incomplete,omitempty"`
+	// Frames (access units) counted while a viewer is attached. A frame that
+	// lost a packet before reaching Insight is dropped whole rather than passed
+	// on damaged, and the outgoing sequence numbers stay continuous, so the
+	// browser cannot see this loss: it shows here only.
+	FramesForwarded         uint64 `json:"frames_forwarded"`
+	FramesDroppedIncomplete uint64 `json:"frames_dropped_incomplete"`
+	// H.265 only: intact frames held back after a loss until a random-access
+	// point restores the stream. Frames held while a viewer joins mid-group are
+	// not counted.
+	FramesWithheldAwaitingKeyframe uint64 `json:"frames_withheld_awaiting_keyframe,omitempty"`
+	// H.264 and H.265 only. A browser decodes nothing until a keyframe arrives,
+	// so keyframes_forwarded staying 0 means no picture: for H.264 while
+	// frames_forwarded grows, for H.265 while frames_withheld_awaiting_keyframe
+	// grows. A forwarded keyframe carries its IDR or IRAP picture complete. A
+	// dropped one is recognized by any surviving fragment of that picture or by
+	// its parameter sets, which are small enough to survive when its full-size
+	// fragments are lost. These counts, frames_forwarded and
+	// frames_dropped_incomplete restart when the codec or the sender's SSRC
+	// changes.
+	KeyframesForwarded         *uint64 `json:"keyframes_forwarded,omitempty"`
+	KeyframesDroppedIncomplete *uint64 `json:"keyframes_dropped_incomplete,omitempty"`
+	// JPEG only: frames no viewer took because every viewer was behind.
 	FramesDroppedBackpressure uint64 `json:"frames_dropped_backpressure,omitempty"`
 }
 
@@ -257,7 +291,16 @@ type DiagnosticsSnapshot struct {
 	EstimatedSequenceGaps  uint64            `json:"estimated_sequence_gaps"`
 	EstimatedJitterMS      float64           `json:"estimated_jitter_ms"`
 	MalformedPackets       uint64            `json:"malformed_packets"`
-	RecentErrors           []string          `json:"recent_errors,omitempty"`
+	// The RTP socket's receive buffer as the kernel granted it, which caps the
+	// request at net.core.rmem_max. (Linux's SO_RCVBUF reports twice this, to
+	// cover its bookkeeping; this is the halved value.)
+	SocketReceiveBufferBytes int `json:"socket_receive_buffer_bytes,omitempty"`
+	// Datagrams the kernel discarded on the RTP socket, so vf never read them:
+	// almost always because the receive buffer was full (it also counts the
+	// rare datagram failing its UDP checksum). Linux only; absent where the
+	// platform cannot report it.
+	SocketOverflowDrops *uint64  `json:"socket_overflow_drops,omitempty"`
+	RecentErrors        []string `json:"recent_errors,omitempty"`
 }
 
 type nalObservation struct {
@@ -306,8 +349,14 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 	s.updateJitter(pkt, now)
 	if s.mediaCodec != videoCodecUnknown && codec != s.mediaCodec {
 		s.resetMediaDiagnostics()
+	} else if s.mediaCodec != videoCodecUnknown && pkt.SSRC != previousSSRC {
+		// A new sender: what the previous one delivered says nothing about it.
+		s.resetFrameDiagnostics()
 	}
 	s.mediaCodec = codec
+	if packetBytes > s.largestPacketBytes {
+		s.largestPacketBytes = packetBytes
+	}
 	switch codec {
 	case videoCodecH264:
 		s.updateH264Media(pkt.Payload, now)
@@ -394,10 +443,55 @@ func (s *IngestStats) RecordForwarded(packetBytes int) {
 	s.bytesForwarded += uint64(packetBytes)
 }
 
+// RecordVideoFrameForwarded counts an H.264 or H.265 frame sent to the viewers.
+// Its packets are counted by RecordForwarded.
+func (s *IngestStats) RecordVideoFrameForwarded(keyframe bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.framesForwarded++
+	if keyframe {
+		s.keyframesForwarded++
+	}
+}
+
+// RecordVideoFramesDropped counts the H.264 or H.265 frames one packet settled
+// without forwarding them.
+func (s *IngestStats) RecordVideoFramesDropped(outcome accessUnitOutcome) {
+	if !outcome.abandoned && outcome.dropped == accessUnitNotDropped {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if outcome.abandoned {
+		s.recordFrameIncompleteLocked(outcome.abandonedKeyframe)
+	}
+	switch outcome.dropped {
+	case accessUnitDroppedIncomplete:
+		s.recordFrameIncompleteLocked(outcome.keyframe)
+	case accessUnitWithheldAwaitingKeyframe:
+		s.framesWithheldAwaitingKeyframe++
+	}
+}
+
+func (s *IngestStats) recordFrameIncompleteLocked(keyframe bool) {
+	s.framesDroppedIncomplete++
+	if keyframe {
+		s.keyframesDroppedIncomplete++
+		s.addRecentErrorLocked("keyframe dropped: packets were lost before vf received them")
+	}
+}
+
+// RecordSocketDiagnostics stores what the kernel reports about the RTP socket.
+func (s *IngestStats) RecordSocketDiagnostics(diagnostics socketDiagnostics) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.socket = diagnostics
+}
+
 func (s *IngestStats) RecordJPEGFrameForwarded(packets, frameBytes int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jpegFramesForwarded++
+	s.framesForwarded++
 	s.packetsForwarded += uint64(packets)
 	s.bytesForwarded += uint64(frameBytes)
 }
@@ -405,7 +499,7 @@ func (s *IngestStats) RecordJPEGFrameForwarded(packets, frameBytes int) {
 func (s *IngestStats) RecordJPEGFrameIncomplete(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jpegFramesDroppedIncomplete++
+	s.framesDroppedIncomplete++
 	s.addRecentErrorLocked(fmt.Sprintf("jpeg frame dropped: %v", err))
 }
 
@@ -534,6 +628,7 @@ func (s *IngestStats) Snapshot(includeVerbose bool, trackAttached bool, now time
 			PacketRatePPS:      roundFloat(packetRate, 1),
 			LastSequenceNumber: s.lastSequence,
 			LastTimestamp:      s.lastRTPTimestamp,
+			LargestPacketBytes: s.largestPacketBytes,
 		},
 		Forwarding: ForwardingSnapshot{
 			WebRTCTrackAttached:   trackAttached,
@@ -542,23 +637,31 @@ func (s *IngestStats) Snapshot(includeVerbose bool, trackAttached bool, now time
 			PacketsDroppedNoTrack: s.droppedNoTrack,
 			WriteErrors:           s.writeErrors,
 
-			FramesForwarded:           s.jpegFramesForwarded,
-			FramesDroppedIncomplete:   s.jpegFramesDroppedIncomplete,
-			FramesDroppedBackpressure: s.jpegFramesDroppedBackpressure,
+			FramesForwarded:                s.framesForwarded,
+			FramesDroppedIncomplete:        s.framesDroppedIncomplete,
+			FramesWithheldAwaitingKeyframe: s.framesWithheldAwaitingKeyframe,
+			FramesDroppedBackpressure:      s.jpegFramesDroppedBackpressure,
 		},
 		Media:  media,
 		WebRTC: s.snapshotWebRTC(),
 	}
+	if codec == videoCodecH264 || codec == videoCodecH265 {
+		keyframesForwarded, keyframesDropped := s.keyframesForwarded, s.keyframesDroppedIncomplete
+		snapshot.Forwarding.KeyframesForwarded = &keyframesForwarded
+		snapshot.Forwarding.KeyframesDroppedIncomplete = &keyframesDropped
+	}
 
 	if includeVerbose {
 		snapshot.Diagnostics = &DiagnosticsSnapshot{
-			PayloadTypesSeen:       uint8MapToStringMap(s.payloadTypesSeen),
-			NALTypeCounts:          uint8MapToStringMap(s.nalTypeCounts),
-			PacketizationModesSeen: copyStringUint64Map(s.packetizationModesSeen),
-			EstimatedSequenceGaps:  s.sequenceGaps,
-			EstimatedJitterMS:      roundFloat((s.jitter/videoRTPClockRate)*1000, 3),
-			MalformedPackets:       s.malformedPackets,
-			RecentErrors:           append([]string(nil), s.recentErrors...),
+			PayloadTypesSeen:         uint8MapToStringMap(s.payloadTypesSeen),
+			NALTypeCounts:            uint8MapToStringMap(s.nalTypeCounts),
+			PacketizationModesSeen:   copyStringUint64Map(s.packetizationModesSeen),
+			EstimatedSequenceGaps:    s.sequenceGaps,
+			EstimatedJitterMS:        roundFloat((s.jitter/videoRTPClockRate)*1000, 3),
+			MalformedPackets:         s.malformedPackets,
+			SocketReceiveBufferBytes: s.socket.receiveBufferBytes,
+			SocketOverflowDrops:      s.socket.overflowDropsPointer(),
+			RecentErrors:             append([]string(nil), s.recentErrors...),
 		}
 	}
 
@@ -725,6 +828,20 @@ func (s *IngestStats) resetMediaDiagnostics() {
 	s.haveJPEGHeader = false
 	clear(s.nalTypeCounts)
 	clear(s.packetizationModesSeen)
+	s.resetFrameDiagnostics()
+}
+
+// resetFrameDiagnostics forgets the frame counts and packet size of the
+// previous codec or sender. A channel outlives its senders, and these are read
+// against absolute values (keyframes_forwarded staying 0, largest_packet_bytes
+// below the sender's packet size), which a previous sender's history would mask.
+func (s *IngestStats) resetFrameDiagnostics() {
+	s.framesForwarded = 0
+	s.framesDroppedIncomplete = 0
+	s.framesWithheldAwaitingKeyframe = 0
+	s.keyframesForwarded = 0
+	s.keyframesDroppedIncomplete = 0
+	s.largestPacketBytes = 0
 }
 
 func (s *IngestStats) snapshotWebRTC() WebRTCSnapshot {
@@ -743,7 +860,15 @@ func (s *IngestStats) addRecentErrorLocked(message string) {
 	if message == "" {
 		return
 	}
-	s.recentErrors = append(s.recentErrors, fmt.Sprintf("%s %s", time.Now().UTC().Format(time.RFC3339Nano), message))
+	stamped := fmt.Sprintf("%s %s", time.Now().UTC().Format(time.RFC3339Nano), message)
+	if len(s.recentErrors) > 0 && message == s.lastRecentError {
+		s.lastRecentErrorRepeats++
+		s.recentErrors[len(s.recentErrors)-1] = fmt.Sprintf("%s (%d times in a row)", stamped, s.lastRecentErrorRepeats)
+		return
+	}
+	s.lastRecentError = message
+	s.lastRecentErrorRepeats = 1
+	s.recentErrors = append(s.recentErrors, stamped)
 	if len(s.recentErrors) > maxRecentErrors {
 		s.recentErrors = s.recentErrors[len(s.recentErrors)-maxRecentErrors:]
 	}

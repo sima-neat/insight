@@ -160,7 +160,7 @@
       "get": {
         "tags": ["Diagnostics"],
         "summary": "Get vf UDP and RTP ingest statistics",
-        "description": "Shows whether video RTP and metadata JSON are reaching vf before WebRTC delivery is considered. A healthy H.264 input normally has increasing packet and bitrate counters, observed SPS/PPS, and periodic IDR frames. Add `verbose=1` for payload types, NAL counts, sequence gaps, jitter estimates, malformed packets, and recent errors; add `all=1` to include inactive channels.",
+        "description": "Shows whether video RTP and metadata JSON are reaching vf before WebRTC delivery is considered. A healthy H.264 input normally has increasing packet and bitrate counters, observed SPS/PPS, and periodic IDR frames. While a viewer is attached, `forwarding` counts frames and keyframes forwarded or dropped because packets were lost before vf: `keyframes_forwarded` staying 0 means the browser can show no picture, and `rtp.largest_packet_bytes` below the sender's packet size means the network path drops full-size datagrams. Add `verbose=1` for payload types, NAL counts, sequence gaps, jitter estimates, malformed packets, socket overflow drops, and recent errors; add `all=1` to include inactive channels.",
         "operationId": "getIngestStats",
         "parameters": [
           {"$ref": "#/components/parameters/AllChannels"},
