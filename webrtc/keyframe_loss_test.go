@@ -395,3 +395,26 @@ func TestH265LossBeforeAViewerJoinsIsNotReportedAsWithheld(t *testing.T) {
 		t.Fatalf("expected the viewer to see only the IRAP and no loss: %#v", forwarding)
 	}
 }
+
+// A sender lost packets and was replaced before its next IRAP. The new sender
+// waits for its first IRAP like any stream start, and that wait is not
+// reported as frames withheld after a loss.
+func TestH265NewSenderDoesNotInheritThePreviousSendersLoss(t *testing.T) {
+	channel, media := newViewedTestChannel(t, videoCodecH265)
+	old := []testRTP{
+		testRTPPacket(t, 10, 9000, true, []byte{0x26, 0x01}),  // IRAP
+		testRTPPacket(t, 12, 12000, true, []byte{0x02, 0x01}), // after a gap
+	}
+	replacement := withSSRC(t, []testRTP{
+		testRTPPacket(t, 500, 30000, true, []byte{0x02, 0x01}),
+		testRTPPacket(t, 501, 33000, true, []byte{0x02, 0x01}),
+		testRTPPacket(t, 502, 36000, true, []byte{0x26, 0x01}), // IRAP
+	}, 1234)
+	ingestAndForward(channel, media, append(old, replacement...), 1<<16)
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+		forwarding.FramesForwarded != 1 {
+		t.Fatalf("expected the new sender's IRAP forwarded and no loss reported: %#v", forwarding)
+	}
+}

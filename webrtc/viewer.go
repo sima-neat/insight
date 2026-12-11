@@ -385,6 +385,11 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	// no sequence baseline to compare against, and any unfinished access unit it
 	// interrupts belonged to the previous source.
 	sameSource := b.haveSequence && pkt.SSRC == b.sequenceSSRC
+	if b.haveSequence && !sameSource {
+		// The new sender still starts at its first IRAP, but that wait is a
+		// stream start, not the previous sender's loss.
+		b.waitingAfterLoss = false
+	}
 	sequenceDiscontinuity := sameSource && pkt.SequenceNumber != b.nextSequence
 	b.sequenceBreak = b.sequenceBreak || sequenceDiscontinuity
 	b.nextSequence = pkt.SequenceNumber + 1
