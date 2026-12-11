@@ -97,6 +97,17 @@ class EnsureVenvTests(unittest.TestCase):
             ["/opt/homebrew/bin/python3.11", "-m", "venv", str(self.venv_dir)], check=True
         )
 
+    def test_keeps_an_old_venv_when_no_new_python_is_found(self):
+        with (
+            mock.patch.object(installer, "_python_version", return_value=(3, 9)),
+            mock.patch.object(installer, "_find_python", side_effect=RuntimeError("no python")),
+            mock.patch.object(installer.subprocess, "run") as run,
+            self.assertRaises(RuntimeError),
+        ):
+            installer._ensure_venv(self.venv_dir)
+        self.assertTrue((self.venv_dir / "marker").exists())
+        run.assert_not_called()
+
     def test_keeps_a_venv_with_a_supported_python(self):
         with (
             mock.patch.object(installer, "_python_version", return_value=(3, 11)),

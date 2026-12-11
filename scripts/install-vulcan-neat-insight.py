@@ -73,10 +73,12 @@ def _ensure_venv(venv_dir: Path) -> Path:
         version = _python_version(python_bin)
         if version and version >= MIN_PYTHON:
             return python_bin
+    base_python = _find_python()
+    if python_bin.exists():
         print(f"Rebuilding {venv_dir}: its Python is older than 3.10 or does not run.")
         shutil.rmtree(venv_dir)
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([_find_python(), "-m", "venv", str(venv_dir)], check=True)
+    subprocess.run([base_python, "-m", "venv", str(venv_dir)], check=True)
     return python_bin
 
 
