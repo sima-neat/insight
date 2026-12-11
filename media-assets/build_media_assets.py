@@ -1094,14 +1094,41 @@ def index_sources_by_id(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return sources
 
 
+# Where a source video came from and the terms it is published under. Every
+# source must state them before it is converted and published.
+SOURCE_LICENSE_FIELDS: tuple[str, ...] = ("source_url", "license", "attribution")
+
+
+def validate_source_licenses(sources: list[dict[str, Any]]) -> None:
+    problems = []
+    for source in sources:
+        missing = [
+            field
+            for field in SOURCE_LICENSE_FIELDS
+            if not isinstance(source.get(field), str) or not source[field].strip()
+        ]
+        if missing:
+            problems.append(
+                f"{source.get('id', '<unknown>')}: missing {', '.join(missing)}"
+            )
+    if problems:
+        raise SystemExit(
+            "Every source in sources.json must name where it came from and its license "
+            "before it is published:\n  " + "\n  ".join(problems)
+        )
+
+
 def source_index_record(source: dict[str, Any], base_url: str) -> dict[str, Any]:
-    return {
+    record = {
         "id": source["id"],
         "title": source.get("title", source["id"]),
         "description": source.get("description", ""),
         "file": source.get("file", source_filename(source)),
         "url": source_url(source, base_url),
     }
+    for field in SOURCE_LICENSE_FIELDS:
+        record[field] = source.get(field, "")
+    return record
 
 
 def source_record_changed(
@@ -1110,9 +1137,12 @@ def source_record_changed(
     if existing_source is None:
         return False
     current = source_index_record(source, base_url)
+    # Asset records do not carry the license fields, so a license-only edit
+    # updates the source record without re-reading every published rendition.
     return any(
         str(existing_source.get(key, "")) != str(current.get(key, ""))
         for key in current
+        if key not in SOURCE_LICENSE_FIELDS
     )
 
 
@@ -1279,6 +1309,7 @@ def main() -> int:
             raise SystemExit(f"Unknown source id(s): {', '.join(sorted(missing))}")
     if not sources and not args.allow_empty_sources:
         raise SystemExit("No sources selected")
+    validate_source_licenses(sources)
     renditions = list(RENDITIONS)
     if args.profile:
         selected_profiles = set(args.profile)

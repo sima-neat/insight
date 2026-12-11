@@ -422,5 +422,56 @@ class MediaAssetBuilderTests(unittest.TestCase):
         self.assertEqual(low_fps_shards[0]["profiles"], "720p20 720p10")
 
 
+class SourceLicenseTests(unittest.TestCase):
+    SOURCE = {
+        "id": "sample",
+        "title": "Sample",
+        "description": "Sample scene.",
+        "file": "sample.mp4",
+        "source_url": "https://example.com/sample",
+        "license": "CC-BY-4.0",
+        "attribution": "Sample Author",
+    }
+
+    def test_every_published_source_names_its_origin_and_license(self):
+        sources_path = Path(__file__).parents[1] / "media-assets" / "sources.json"
+        config = build_media_assets.load_json(sources_path)
+
+        build_media_assets.validate_source_licenses(config["sources"])
+
+    def test_source_without_license_fields_is_rejected(self):
+        source = {key: value for key, value in self.SOURCE.items() if key != "license"}
+        source["attribution"] = "  "
+
+        with self.assertRaises(SystemExit) as raised:
+            build_media_assets.validate_source_licenses([dict(self.SOURCE), source])
+
+        self.assertIn("sample: missing license, attribution", str(raised.exception))
+
+    def test_index_record_carries_license_fields(self):
+        record = build_media_assets.source_index_record(
+            self.SOURCE, "https://example.com/raw/"
+        )
+
+        self.assertEqual(record["source_url"], "https://example.com/sample")
+        self.assertEqual(record["license"], "CC-BY-4.0")
+        self.assertEqual(record["attribution"], "Sample Author")
+
+    def test_license_only_change_does_not_refresh_assets(self):
+        base_url = "https://example.com/raw/"
+        published = build_media_assets.source_index_record(
+            {key: self.SOURCE[key] for key in ("id", "title", "description", "file")},
+            base_url,
+        )
+        renamed = dict(self.SOURCE, title="Renamed")
+
+        self.assertFalse(
+            build_media_assets.source_record_changed(self.SOURCE, published, base_url)
+        )
+        self.assertTrue(
+            build_media_assets.source_record_changed(renamed, published, base_url)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
