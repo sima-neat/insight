@@ -97,6 +97,22 @@ class EnsureVenvTests(unittest.TestCase):
             ["/opt/homebrew/bin/python3.11", "-m", "venv", str(self.venv_dir)], check=True
         )
 
+    def test_rebuilds_a_venv_whose_python_link_is_broken(self):
+        python_link = self.venv_dir / "bin" / "python"
+        python_link.unlink()
+        python_link.symlink_to("/nonexistent/python3.12")
+        with (
+            mock.patch.object(installer, "_python_version", return_value=None),
+            mock.patch.object(installer, "_find_python", return_value="/opt/homebrew/bin/python3.13"),
+            mock.patch.object(installer.subprocess, "run") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            installer._ensure_venv(self.venv_dir)
+        self.assertFalse((self.venv_dir / "marker").exists())
+        run.assert_called_once_with(
+            ["/opt/homebrew/bin/python3.13", "-m", "venv", str(self.venv_dir)], check=True
+        )
+
     def test_keeps_an_old_venv_when_no_new_python_is_found(self):
         with (
             mock.patch.object(installer, "_python_version", return_value=(3, 9)),
