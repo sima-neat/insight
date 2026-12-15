@@ -35,6 +35,7 @@ class FindPythonTests(unittest.TestCase):
             mock.patch.object(installer, "sys", OLD_SYS),
             mock.patch.object(installer.shutil, "which", side_effect=which),
             mock.patch.object(installer, "_python_version", side_effect=version),
+            mock.patch.object(installer, "_has_module", return_value=True),
         ):
             self.assertEqual(installer._find_python(), "/somewhere/bin/python3.11")
 
@@ -48,8 +49,18 @@ class FindPythonTests(unittest.TestCase):
             mock.patch.object(installer, "sys", OLD_SYS),
             mock.patch.object(installer.shutil, "which", return_value=None),
             mock.patch.object(installer, "_python_version", side_effect=version),
+            mock.patch.object(installer, "_has_module", return_value=True),
         ):
             self.assertEqual(installer._find_python(), brew_python)
+
+    def test_skips_a_python_that_cannot_create_a_venv(self):
+        with (
+            mock.patch.object(installer, "sys", OLD_SYS),
+            mock.patch.object(installer.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(installer, "_python_version", return_value=(3, 11)),
+            mock.patch.object(installer, "_has_module", side_effect=lambda python, _: str(python).endswith("3.11")),
+        ):
+            self.assertEqual(installer._find_python(), "/usr/bin/python3.11")
 
     def test_explains_how_to_get_python_when_none_is_found(self):
         with (
@@ -81,7 +92,7 @@ class EnsureVenvTests(unittest.TestCase):
         self.venv_dir = Path(tmp.name) / "venv"
         (self.venv_dir / "bin").mkdir(parents=True)
         (self.venv_dir / "bin" / "python").touch()
-        (self.venv_dir / "marker").touch()
+        (self.venv_dir / "pyvenv.cfg").touch()
 
     def test_rebuilds_a_venv_with_an_old_python(self):
         with (
@@ -92,9 +103,8 @@ class EnsureVenvTests(unittest.TestCase):
         ):
             installer._ensure_venv(self.venv_dir)
         self.assertIn("Rebuilding", output.getvalue())
-        self.assertFalse((self.venv_dir / "marker").exists())
         run.assert_called_once_with(
-            ["/opt/homebrew/bin/python3.11", "-m", "venv", str(self.venv_dir)], check=True
+            ["/opt/homebrew/bin/python3.11", "-m", "venv", "--clear", str(self.venv_dir)], check=True
         )
 
     def test_rebuilds_a_venv_whose_python_link_is_broken(self):
@@ -108,9 +118,8 @@ class EnsureVenvTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             installer._ensure_venv(self.venv_dir)
-        self.assertFalse((self.venv_dir / "marker").exists())
         run.assert_called_once_with(
-            ["/opt/homebrew/bin/python3.13", "-m", "venv", str(self.venv_dir)], check=True
+            ["/opt/homebrew/bin/python3.13", "-m", "venv", "--clear", str(self.venv_dir)], check=True
         )
 
     def test_keeps_an_old_venv_when_no_new_python_is_found(self):
@@ -121,17 +130,39 @@ class EnsureVenvTests(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             installer._ensure_venv(self.venv_dir)
-        self.assertTrue((self.venv_dir / "marker").exists())
         run.assert_not_called()
 
     def test_keeps_a_venv_with_a_supported_python(self):
         with (
             mock.patch.object(installer, "_python_version", return_value=(3, 11)),
+            mock.patch.object(installer, "_has_module", return_value=True),
             mock.patch.object(installer.subprocess, "run") as run,
         ):
             python_bin = installer._ensure_venv(self.venv_dir)
         self.assertEqual(python_bin, self.venv_dir / "bin" / "python")
-        self.assertTrue((self.venv_dir / "marker").exists())
+        run.assert_not_called()
+
+    def test_rebuilds_a_half_built_venv_without_pip(self):
+        with (
+            mock.patch.object(installer, "_python_version", return_value=(3, 11)),
+            mock.patch.object(installer, "_has_module", return_value=False),
+            mock.patch.object(installer, "_find_python", return_value="/usr/bin/python3.11"),
+            mock.patch.object(installer.subprocess, "run") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            installer._ensure_venv(self.venv_dir)
+        run.assert_called_once_with(
+            ["/usr/bin/python3.11", "-m", "venv", "--clear", str(self.venv_dir)], check=True
+        )
+
+    def test_does_not_clear_a_directory_that_is_not_a_venv(self):
+        (self.venv_dir / "pyvenv.cfg").unlink()
+        with (
+            mock.patch.object(installer, "_python_version", return_value=(3, 9)),
+            mock.patch.object(installer.subprocess, "run") as run,
+            self.assertRaisesRegex(RuntimeError, "not a virtual environment"),
+        ):
+            installer._ensure_venv(self.venv_dir)
         run.assert_not_called()
 
 

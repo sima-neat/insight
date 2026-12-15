@@ -51,18 +51,23 @@ def _python_version(python_bin: str | Path) -> tuple[int, int] | None:
         return None
 
 
+def _has_module(python_bin: str | Path, module: str) -> bool:
+    return subprocess.run([str(python_bin), "-c", f"import {module}"], capture_output=True).returncode == 0
+
+
 def _find_python() -> str:
     if sys.version_info[:2] >= MIN_PYTHON:
         return sys.executable
     for name in PYTHON_CANDIDATES:
         for candidate in (shutil.which(name), *(Path(directory) / name for directory in EXTRA_PYTHON_DIRS)):
             version = _python_version(candidate) if candidate else None
-            if version and version >= MIN_PYTHON:
+            # Debian and Ubuntu ship Python without ensurepip, which venv needs.
+            if version and version >= MIN_PYTHON and _has_module(candidate, "ensurepip"):
                 return str(candidate)
     found = ".".join(str(part) for part in sys.version_info[:2])
     raise RuntimeError(
         f"neat-insight needs Python 3.10 or newer, but this installer runs on Python {found} "
-        f"({sys.executable}) and no Python 3.10 or newer was found. "
+        f"({sys.executable}) and no Python 3.10 or newer that can create a venv was found. "
         "Install one (on macOS: brew install python@3.11) and rerun the installation."
     )
 
@@ -70,16 +75,21 @@ def _find_python() -> str:
 def _ensure_venv(venv_dir: Path) -> Path:
     python_bin = _venv_python(venv_dir)
     # lexists: a venv whose base Python was removed (e.g. a Homebrew upgrade) has a dangling symlink.
-    if os.path.lexists(python_bin):
+    exists = os.path.lexists(python_bin)
+    if exists:
         version = _python_version(python_bin)
-        if version and version >= MIN_PYTHON:
+        if version and version >= MIN_PYTHON and _has_module(python_bin, "pip"):
             return python_bin
-    base_python = _find_python()
-    if os.path.lexists(python_bin):
-        print(f"Rebuilding {venv_dir}: its Python is older than 3.10 or does not run.")
-        shutil.rmtree(venv_dir)
+        if not (venv_dir / "pyvenv.cfg").is_file():
+            raise RuntimeError(
+                f"{venv_dir} is not a virtual environment. Set NEAT_INSIGHT_VENV_DIR to another directory."
+            )
+    command = [_find_python(), "-m", "venv", str(venv_dir)]
+    if exists:
+        print(f"Rebuilding {venv_dir}: its Python is older than 3.10 or does not work.")
+        command.insert(3, "--clear")
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([base_python, "-m", "venv", str(venv_dir)], check=True)
+    subprocess.run(command, check=True)
     return python_bin
 
 
