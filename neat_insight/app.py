@@ -718,12 +718,13 @@ def _is_streamable_media(name: str) -> bool:
     return Path(name).suffix.lower() in STREAMABLE_MEDIA_EXTENSIONS
 
 
-def build_media_tree(base_path: Path, rel_path: str = "") -> list:
+def build_media_tree(base_path: Path, rel_path: str = "", unreadable: frozenset[str] = frozenset()) -> list:
     """Return the visible entries under base_path/rel_path as tree nodes.
 
     Folders come first, then files, both ordered case-insensitively. Hidden entries and macOS
     archive metadata are skipped. File nodes carry ``streamable``; folder nodes carry
     ``streamable_count``, the number of streamable files anywhere beneath them (issue #113).
+    Files whose relative path is in ``unreadable`` are not streamable.
     """
     result = []
     full_path = base_path / rel_path
@@ -737,7 +738,7 @@ def build_media_tree(base_path: Path, rel_path: str = "") -> list:
         rel_entry_path = os.path.join(rel_path, entry).replace(os.path.sep, "/")
         if abs_entry_path.is_dir() and not abs_entry_path.is_symlink():
             try:
-                children = build_media_tree(base_path, rel_entry_path)
+                children = build_media_tree(base_path, rel_entry_path, unreadable)
             except RecursionError:
                 children = []
             count = sum(
@@ -759,7 +760,9 @@ def build_media_tree(base_path: Path, rel_path: str = "") -> list:
                     "name": entry,
                     "path": rel_entry_path,
                     "type": "file",
-                    "streamable": _is_streamable_media(entry) and not abs_entry_path.is_dir(),
+                    "streamable": _is_streamable_media(entry)
+                    and rel_entry_path not in unreadable
+                    and not abs_entry_path.is_dir(),
                 }
             )
     return result
@@ -771,7 +774,8 @@ def list_media_files():
     """Return a recursive tree of files under MEDIA_DIR with streamable flags and per-folder streamable counts."""
     if not MEDIA_DIR.exists():
         return jsonify([])
-    return jsonify(build_media_tree(MEDIA_DIR))
+    unreadable = frozenset(renditions.unreadable_sources(RENDITIONS_INDEX_FILE, MEDIA_DIR))
+    return jsonify(build_media_tree(MEDIA_DIR, unreadable=unreadable))
 
 
 # API: report whether optional media inspection/streaming tools are installed.
@@ -1306,11 +1310,18 @@ def _iter_optimizable_videos(root: Path) -> List[Path]:
     if root.is_file():
         candidates = [root]
     else:
-        candidates = [path for path in root.rglob("*") if path.is_file()]
+        # Hidden entries and macOS archive metadata are skipped, as in the media listing.
+        candidates = [
+            path
+            for path in root.rglob("*")
+            if path.is_file()
+            and not any(part.startswith(".") or part == "__MACOSX" for part in path.relative_to(root).parts)
+        ]
     return sorted(path for path in candidates if path.suffix.lower() in OPTIMIZABLE_VIDEO_EXTENSIONS)
 
 
 def _optimize_video_file(path: Path):
+    """Yield progress lines; return True when the FFmpeg conversion failed."""
     label = _relative_media_label(path)
     if shutil.which("ffprobe") is None:
         yield f"FFprobe is not installed; keeping original {label} because the codec cannot be detected.\n"
@@ -1412,21 +1423,41 @@ def _optimize_video_file(path: Path):
         output_path.unlink(missing_ok=True)
         details = "\n".join(diagnostics[-4:]) or f"ffmpeg exited with status {return_code}"
         yield f"FFmpeg conversion failed for {label}: {details}\n"
-        return
+        return True
 
     output_path.replace(path)
     yield f"Optimized {label}: H.264 baseline, GOP {OPTIMIZED_VIDEO_GOP}, B-frames disabled, source frame rate preserved.\n"
 
 
+def _remember_unreadable_media(paths: List[Path]) -> None:
+    """Probe files FFmpeg could not convert, so that unreadable ones are not offered as streamable."""
+    rel_paths = [path.relative_to(MEDIA_DIR).as_posix() for path in paths]
+    try:
+        renditions.source_infos(RENDITIONS_INDEX_FILE, MEDIA_DIR, rel_paths)
+    except OSError as exc:
+        logging.warning("Failed to record unreadable media: %s", exc)
+
+
 def _optimize_media_files(root: Path):
+    """Yield progress for every MP4 under root, ending with the line that tells whether the upload succeeded."""
     videos = _iter_optimizable_videos(root)
     if not videos:
         yield "No MP4 files found to optimize.\n"
+        yield "Upload complete.\n"
         return
 
+    failed = []
     for index, video_path in enumerate(videos, start=1):
         yield f"Preparing file {index}/{len(videos)}: {_relative_media_label(video_path)}\n"
-        yield from _optimize_video_file(video_path)
+        if (yield from _optimize_video_file(video_path)):
+            failed.append(video_path)
+
+    if failed:
+        _remember_unreadable_media(failed)
+        names = ", ".join(_relative_media_label(path) for path in failed)
+        yield f"Upload failed: FFmpeg could not convert {len(failed)}/{len(videos)} MP4 file(s): {names}\n"
+    else:
+        yield "Upload complete.\n"
 
 
 def _media_catalog_index() -> dict[str, Any]:
@@ -2148,14 +2179,12 @@ def upload_media():
                 if temp_path.exists():
                     temp_path.unlink(missing_ok=True)
             yield from _optimize_media_files(target_dir)
-            yield "Upload complete.\n"
             return
 
         target_path = MEDIA_DIR / filename
         uploaded_file.save(target_path)
         yield f"Uploaded to {target_path}\n"
         yield from _optimize_media_files(target_path)
-        yield "Upload complete.\n"
 
     return Response(stream_with_context(generate()), mimetype="text/plain")
 
@@ -2335,13 +2364,14 @@ def media_preview_mjpeg():
 # API: list media files that can be assigned to streaming sources.
 @app.get("/api/mediasrc/videos")
 def list_video_files():
-    """Return sorted relative paths for files whose extension is accepted by the media-source streamer."""
+    """Return sorted relative paths for files the media-source streamer accepts, without known unreadable ones."""
     video_files = _collect_video_files()
     return jsonify(video_files)
 
 
 def _collect_video_files():
     video_files = []
+    unreadable = renditions.unreadable_sources(RENDITIONS_INDEX_FILE, MEDIA_DIR)
     for root, dirs, files in os.walk(MEDIA_DIR):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__MACOSX"]
         for fname in files:
@@ -2350,7 +2380,8 @@ def _collect_video_files():
             if _is_streamable_media(fname):
                 full_path = Path(root) / fname
                 rel = os.path.relpath(full_path, MEDIA_DIR).replace(os.path.sep, "/")
-                video_files.append(rel)
+                if rel not in unreadable:
+                    video_files.append(rel)
     return sorted(video_files)
 
 
@@ -2379,6 +2410,11 @@ def _allowed_transports_for_codec(codec: str) -> list[str]:
 
 
 def _codec_detection_error(file_name: str) -> str:
+    if shutil.which("ffprobe") is not None:
+        return (
+            f"Unable to detect the media codec for {file_name}. "
+            "The file may be damaged or use an unsupported codec; use a supported H.264, H.265, or MJPEG source."
+        )
     return (
         f"Unable to detect the media codec for {file_name}. "
         "Install FFmpeg with ffprobe and use a supported H.264, H.265, or MJPEG source."
