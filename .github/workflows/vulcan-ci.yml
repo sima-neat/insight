@@ -1,0 +1,408 @@
+name: Vulcan CI
+
+run-name: ${{ github.event.head_commit.message || github.ref_name || 'Vulcan CI' }} (${{ vars.VULCAN_ENV || 'production' }})
+
+# Insight Next's trunk (integration/insight-next) and its feature and fix branches
+# (integration/insight-next-*) build, test and publish to Vulcan, installable by branch name:
+#   sima-cli neat install insight@<branch>
+#   insight-admin update <branch>        (in the SDK container)
+# GitHub runs the workflow files of the pushed commit, so develop's branches keep develop's own
+# Vulcan CI and this file never runs for them. No tag trigger yet: releases come later.
+on:
+  push:
+    branches:
+      - integration/insight-next
+      - integration/insight-next-*
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+  id-token: write
+  packages: read
+
+concurrency:
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  test:
+    name: Unit tests
+    uses: ./.github/workflows/tests.yml
+
+  build:
+    name: Build ${{ matrix.target_platform }}
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        target_platform:
+          - linux-amd64
+          - linux-aarch64
+          - macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Install system tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y unzip binutils gcc-aarch64-linux-gnu
+
+      - name: Build wheel
+        run: |
+          set -euo pipefail
+          ./build.sh --target-platform "${{ matrix.target_platform }}"
+
+      # One wheel per target, holding the server, MediaMTX and (on Linux) the RTSP socket shim.
+      - name: Validate wheel artifact
+        env:
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+        run: |
+          set -euo pipefail
+          mapfile -t WHEELS < <(find dist -maxdepth 1 -type f -name '*.whl' | sort)
+          if [[ "${#WHEELS[@]}" -ne 1 ]]; then
+            echo "Expected exactly one wheel for ${TARGET_PLATFORM}; found ${#WHEELS[@]}." >&2
+            printf '  %s\n' "${WHEELS[@]}" >&2 || true
+            exit 1
+          fi
+          ls -lh "${WHEELS[0]}"
+          python3 - "${WHEELS[0]}" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          target = os.environ["TARGET_PLATFORM"]
+          names = set(zipfile.ZipFile(wheel).namelist())
+          required = [
+              "neat_insight/launcher.py",
+              "neat_insight/bin/neat-insight",
+              "neat_insight/bin/mediamtx",
+              "neat_insight/bin/mediamtx.yml",
+              "neat_insight/bin/mediamtx.LICENSE",
+          ]
+          if target.startswith("linux-"):
+              required.append("neat_insight/bin/ffmpeg_nodelay.so")
+          missing = [name for name in required if name not in names]
+          assert not missing, f"{wheel} is missing {missing}"
+          print(f"{wheel}: all {len(required)} required files present")
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: insight-wheel-${{ matrix.target_platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  package-vulcan-metadata:
+    name: Package Vulcan Metadata
+    runs-on: ubuntu-latest
+    needs:
+      - build
+      - resolve-vulcan-config
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install sima-cli package builder
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          SIMA_CLI_REF="${SIMA_CLI_REF:-main}"
+          python3 -m pip install "sima-cli @ git+https://github.com/sima-neat/sima-cli.git@${SIMA_CLI_REF}"
+          sima-cli packages build --help
+
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: insight-wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate Vulcan package metadata
+        env:
+          VULCAN_ARTIFACT_BASE_URL: ${{ needs.resolve-vulcan-config.outputs.artifact_base_url }}
+        run: |
+          set -euo pipefail
+          VERSION="$(scripts/vulcan-prepare-dist.sh dist)"
+
+          COMPATIBLE_FLAGS=()
+          if sima-cli packages build --help | grep -q -- "--download-compatible-files-only"; then
+            COMPATIBLE_FLAGS+=(--download-compatible-files-only)
+          else
+            echo "sima-cli packages build does not support --download-compatible-files-only; generating metadata without compatible wheel filtering." >&2
+          fi
+
+          sima-cli packages build dist \
+            --name "gh:sima-neat/insight" \
+            --version "${VERSION}" \
+            --description "SiMa.ai Neat Insight web UI and media tooling" \
+            --install-script "python3 install_neat_insight.py || python install_neat_insight.py" \
+            --exclude ".whl" \
+            "${COMPATIBLE_FLAGS[@]}"
+
+          python3 -m json.tool dist/metadata.json >/dev/null
+          cat dist/metadata.json
+          ls -lh dist
+
+      - name: Upload Vulcan dist artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: neat-insight-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  smoke-linux:
+    name: Smoke Test ${{ matrix.wheel_target }}
+    runs-on: ${{ matrix.runner }}
+    needs: package-vulcan-metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - wheel_target: linux-amd64
+            runner: ubuntu-latest
+          - wheel_target: linux-aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Download Vulcan dist artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: neat-insight-dist
+          path: dist
+
+      - name: Install from Vulcan package resources
+        run: |
+          set -euo pipefail
+          cd dist
+          NEAT_INSIGHT_VENV_DIR="${GITHUB_WORKSPACE}/.venv-insight" python3 install_neat_insight.py
+
+      - name: Validate package binaries
+        run: |
+          set -euo pipefail
+          .venv-insight/bin/python - <<'PY'
+          import os
+          import platform
+          from importlib.metadata import version
+          from pathlib import Path
+
+          import neat_insight
+
+          root = Path(neat_insight.__file__).resolve().parent
+          bin_dir = root / "bin"
+          elf_machine = {"x86_64": b"\x3e\x00", "aarch64": b"\xb7\x00"}[platform.machine()]
+
+          def check_elf(path):
+              data = path.read_bytes()[:20]
+              assert data[:4] == b"\x7fELF", f"{path} is not an ELF file"
+              assert data[18:20] == elf_machine, f"{path} is built for the wrong architecture"
+
+          server = bin_dir / "neat-insight"
+          for name in ("neat-insight", "mediamtx", "mediamtx.yml", "mediamtx.LICENSE", "ffmpeg_nodelay.so"):
+              assert (bin_dir / name).is_file(), f"missing {bin_dir / name}"
+          for name in ("neat-insight", "mediamtx"):
+              assert os.access(bin_dir / name, os.X_OK), f"{bin_dir / name} is not executable"
+          for name in ("neat-insight", "mediamtx", "ffmpeg_nodelay.so"):
+              check_elf(bin_dir / name)
+          print("package_root:", root)
+          print("package_version:", version("neat-insight"))
+          PY
+
+      # The server reports the version build.sh gave it; it must be the wheel's. Packaging writes
+      # an all-digit segment without its leading zeros (a short hash like 0123abc stays as is).
+      - name: Check the server's version
+        run: |
+          set -euo pipefail
+          server_version="$(.venv-insight/bin/neat-insight --version)"
+          .venv-insight/bin/python - "${server_version}" <<'PY'
+          import sys
+          from importlib.metadata import version
+
+          def normalize(text):
+              return ".".join(str(int(part)) if part.isdigit() else part for part in text.split("."))
+
+          wheel, server = version("neat-insight"), sys.argv[1]
+          print(f"wheel {wheel}, server {server}")
+          assert normalize(server.replace("+", ".+.")) == normalize(wheel.replace("+", ".+.")), "versions differ"
+          PY
+
+      # Insight serves HTTPS only and has mkcert make its certificate; it never installs mkcert.
+      # ffmpeg and ffprobe are the host tools its sources use.
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y mkcert libnss3-tools ffmpeg
+          mkcert -install
+
+      # curl sends no Origin header, so Insight's refusal of cross-origin writes does not apply.
+      - name: Run service smoke test
+        run: |
+          set -euo pipefail
+          PORT=19900
+          BASE="https://127.0.0.1:${PORT}"
+          LOG=neat-insight-smoke.log
+          OUT="${RUNNER_TEMP}/smoke"
+          mkdir -p "${OUT}"
+          .venv-insight/bin/neat-insight --port "${PORT}" > "${LOG}" 2>&1 &
+          APP_PID=$!
+          echo "APP_PID=${APP_PID}"
+
+          cleanup() {
+            if kill -0 "${APP_PID}" 2>/dev/null; then
+              kill "${APP_PID}" || true
+              wait "${APP_PID}" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for attempt in $(seq 1 90); do
+            if curl -ksf "${BASE}/api/health" > "${OUT}/health.json"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "${APP_PID}" 2>/dev/null; then
+              echo "neat-insight exited before becoming ready" >&2
+              cat "${LOG}" >&2 || true
+              exit 1
+            fi
+            if (( attempt % 10 == 0 )); then
+              echo "Waiting for neat-insight health endpoint (${attempt}/90)..."
+            fi
+            sleep 1
+          done
+
+          if [[ "${ready}" != "1" ]]; then
+            echo "neat-insight did not become healthy within 90 seconds" >&2
+            cat "${LOG}" >&2 || true
+            exit 1
+          fi
+
+          cat "${OUT}/health.json"
+          .venv-insight/bin/python - "${OUT}/health.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              payload = json.load(f)
+          assert payload.get("status") == "ok", payload
+          assert payload.get("service") == "neat-insight", payload
+          print("health payload ok")
+          PY
+
+          # The web UI is embedded in the server; a build without it only warns.
+          curl -ksf "${BASE}/" > "${OUT}/index.html"
+          grep -q "<app-root" "${OUT}/index.html" || { echo "GET / did not serve the web UI" >&2; exit 1; }
+          echo "web UI ok"
+
+          # Palette Code tells Insight Next apart by these two answers.
+          curl -ksf "${BASE}/api/openapi.yaml" > "${OUT}/openapi.yaml"
+          grep -q "^openapi:" "${OUT}/openapi.yaml" || { echo "/api/openapi.yaml is not an OpenAPI document" >&2; exit 1; }
+          echo "openapi.yaml ok"
+          status="$(curl -ks -o /dev/null -w '%{http_code}' "${BASE}/api/openapi.json")"
+          [[ "${status}" == "404" ]] || { echo "/api/openapi.json answered ${status}, expected 404" >&2; exit 1; }
+          echo "openapi.json 404 ok"
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: smoke-${{ matrix.wheel_target }}-logs
+          path: |
+            neat-insight-smoke.log
+            ${{ runner.temp }}/smoke/health.json
+          if-no-files-found: ignore
+
+  resolve-vulcan-config:
+    name: Resolve Vulcan Config
+    uses: sima-neat/.github/.github/workflows/vulcan-resolve-config.yml@main
+    with:
+      vulcan_env: ${{ vars.VULCAN_ENV || 'production' }}
+
+  publish-vulcan-artifacts:
+    name: Publish to Vulcan
+    # Unit tests and the smoke tests gate publication: a build whose tests fail is never
+    # published or promoted.
+    needs:
+      - resolve-vulcan-config
+      - smoke-linux
+      - test
+    uses: sima-neat/.github/.github/workflows/vulcan-publish-artifacts.yml@main
+    with:
+      aws_region: ${{ needs.resolve-vulcan-config.outputs.aws_region }}
+      environment_name: ${{ needs.resolve-vulcan-config.outputs.vulcan_env }}
+      bucket: ${{ needs.resolve-vulcan-config.outputs.artifact_bucket }}
+      role_to_assume: ${{ needs.resolve-vulcan-config.outputs.artifact_publisher_role_arn }}
+      sse_kms_key_id: ${{ needs.resolve-vulcan-config.outputs.artifact_kms_key_id }}
+      cloudfront_distribution_id: ${{ needs.resolve-vulcan-config.outputs.artifact_cloudfront_distribution_id }}
+      artifact_folder: "."
+      artifact_pattern: neat-insight-dist
+      artifact_glob: "*"
+      # Three wheels (linux-amd64, linux-aarch64, macos-arm64), install_neat_insight.py,
+      # neat_insight_vulcan_manifest.json and metadata.json.
+      min_artifact_count: 6
+      cleanup_github_artifacts: true
+
+  promote-latest-tag:
+    name: Promote Vulcan latest tag
+    needs:
+      - resolve-vulcan-config
+      - publish-vulcan-artifacts
+      - smoke-linux
+      - test
+    if: >-
+      ${{ !cancelled() && github.ref_type == 'branch' &&
+          needs.test.result == 'success' &&
+          needs.smoke-linux.result == 'success' &&
+          needs.publish-vulcan-artifacts.result == 'success' }}
+    uses: sima-neat/.github/.github/workflows/vulcan-update-latest-artifacts.yml@main
+    with:
+      aws_region: ${{ needs.resolve-vulcan-config.outputs.aws_region }}
+      environment_name: ${{ needs.resolve-vulcan-config.outputs.vulcan_env }}
+      bucket: ${{ needs.resolve-vulcan-config.outputs.artifact_bucket }}
+      role_to_assume: ${{ needs.resolve-vulcan-config.outputs.artifact_publisher_role_arn }}
+      sse_kms_key_id: ${{ needs.resolve-vulcan-config.outputs.artifact_kms_key_id }}
+      artifact_folder: "."
