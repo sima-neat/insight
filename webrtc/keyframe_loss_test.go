@@ -162,7 +162,7 @@ func TestIngestStatsReportH265FramesWithheldUntilAKeyframe(t *testing.T) {
 
 	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
 	if forwarding.FramesForwarded != 2 || forwarding.FramesDroppedIncomplete != 1 ||
-		forwarding.FramesWithheldAwaitingKeyframe != 1 {
+		withheld(forwarding) != 1 {
 		t.Fatalf("unexpected H.265 frame outcomes: %#v", forwarding)
 	}
 	if forwarding.KeyframesForwarded == nil || *forwarding.KeyframesForwarded != 2 {
@@ -304,7 +304,7 @@ func TestH265ViewerJoiningMidGroupWithholdsNoFramesAfterLoss(t *testing.T) {
 	send(testRTPPacket(t, 14, 21000, true, []byte{0x26, 0x01}))
 
 	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
-	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+	if withheld(forwarding) != 0 || forwarding.FramesDroppedIncomplete != 0 ||
 		forwarding.FramesForwarded != 1 {
 		t.Fatalf("expected only the IRAP forwarded and nothing reported lost: %#v", forwarding)
 	}
@@ -390,7 +390,7 @@ func TestH265LossBeforeAViewerJoinsIsNotReportedAsWithheld(t *testing.T) {
 	send(testRTPPacket(t, 14, 18000, true, []byte{0x26, 0x01}))
 
 	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
-	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+	if withheld(forwarding) != 0 || forwarding.FramesDroppedIncomplete != 0 ||
 		forwarding.FramesForwarded != 1 {
 		t.Fatalf("expected the viewer to see only the IRAP and no loss: %#v", forwarding)
 	}
@@ -413,8 +413,16 @@ func TestH265NewSenderDoesNotInheritThePreviousSendersLoss(t *testing.T) {
 	ingestAndForward(channel, media, append(old, replacement...), 1<<16)
 
 	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
-	if forwarding.FramesWithheldAwaitingKeyframe != 0 || forwarding.FramesDroppedIncomplete != 0 ||
+	if withheld(forwarding) != 0 || forwarding.FramesDroppedIncomplete != 0 ||
 		forwarding.FramesForwarded != 1 {
 		t.Fatalf("expected the new sender's IRAP forwarded and no loss reported: %#v", forwarding)
 	}
+}
+
+// withheld reads frames_withheld_awaiting_keyframe, reported for H.265 only.
+func withheld(forwarding ForwardingSnapshot) uint64 {
+	if forwarding.FramesWithheldAwaitingKeyframe == nil {
+		return 0
+	}
+	return *forwarding.FramesWithheldAwaitingKeyframe
 }

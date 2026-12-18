@@ -138,6 +138,28 @@ type IngestStats struct {
 	// steady failure takes one entry instead of pushing the others out.
 	lastRecentError        string
 	lastRecentErrorRepeats int
+	lastRecentErrorFirstAt string
+
+	// The sender before the last SSRC change, kept while the new SSRC has sent
+	// fewer than straySSRCPackets packets: if the previous sender returns, the
+	// new SSRC was a stray and the previous sender's diagnostics come back.
+	previousSender         senderDiagnostics
+	havePreviousSender     bool
+	packetsSinceSSRCChange int
+}
+
+// What IngestStats knows about one sender, as restarted on an SSRC change.
+type senderDiagnostics struct {
+	ssrc                           uint32
+	lastSequence                   uint16
+	lastRTPTimestamp               uint32
+	framesForwarded                uint64
+	framesDroppedIncomplete        uint64
+	framesWithheldAwaitingKeyframe uint64
+	keyframesForwarded             uint64
+	keyframesDroppedIncomplete     uint64
+	jpegFramesDroppedBackpressure  uint64
+	largestPacketBytes             int
 }
 
 type IngestStatsResponse struct {
@@ -170,8 +192,8 @@ type RTPIngestSnapshot struct {
 	PacketRatePPS      float64 `json:"packet_rate_pps"`
 	LastSequenceNumber uint16  `json:"last_sequence_number,omitempty"`
 	LastTimestamp      uint32  `json:"last_timestamp,omitempty"`
-	// The largest video RTP packet (UDP payload) received from the current
-	// sender and codec; IPv4 and UDP add 28 bytes on the wire. Below the
+	// The largest video RTP packet (UDP payload) received since the current
+	// sender and codec started; IPv4 and UDP add 28 bytes on the wire. Below the
 	// sender's packet size, the path to Insight drops full-size datagrams.
 	LargestPacketBytes int `json:"largest_packet_bytes"`
 }
@@ -186,22 +208,22 @@ type ForwardingSnapshot struct {
 	// Frames (access units) counted while a viewer is attached. A frame that
 	// lost a packet before reaching Insight is dropped whole rather than passed
 	// on damaged, and the outgoing sequence numbers stay continuous, so the
-	// browser cannot see this loss: it shows here only.
+	// browser cannot see this loss: it shows here only. Every frame and keyframe
+	// count below restarts when the codec or the sender's SSRC changes.
 	FramesForwarded         uint64 `json:"frames_forwarded"`
 	FramesDroppedIncomplete uint64 `json:"frames_dropped_incomplete"`
 	// H.265 only: intact frames held back after a loss until a random-access
 	// point restores the stream. Frames held while a viewer joins mid-group are
 	// not counted.
-	FramesWithheldAwaitingKeyframe uint64 `json:"frames_withheld_awaiting_keyframe,omitempty"`
+	FramesWithheldAwaitingKeyframe *uint64 `json:"frames_withheld_awaiting_keyframe,omitempty"`
 	// H.264 and H.265 only. A browser decodes nothing until a keyframe arrives,
-	// so keyframes_forwarded staying 0 means no picture: for H.264 while
-	// frames_forwarded grows, for H.265 while frames_withheld_awaiting_keyframe
-	// grows. A forwarded keyframe carries its IDR or IRAP picture complete. A
-	// dropped one is recognized by any surviving fragment of that picture or by
-	// its parameter sets, which are small enough to survive when its full-size
-	// fragments are lost. These counts, frames_forwarded and
-	// frames_dropped_incomplete restart when the codec or the sender's SSRC
-	// changes.
+	// so keyframes_forwarded not growing across a keyframe interval while a
+	// viewer is attached means no new picture: for H.264 while frames_forwarded
+	// grows, for H.265 while frames_withheld_awaiting_keyframe grows. A
+	// forwarded keyframe carries its IDR or IRAP picture complete. A dropped one
+	// is recognized by any surviving fragment of that picture, or by its
+	// parameter sets when no fragment names another picture type; they are small
+	// enough to survive when its full-size fragments are lost.
 	KeyframesForwarded         *uint64 `json:"keyframes_forwarded,omitempty"`
 	KeyframesDroppedIncomplete *uint64 `json:"keyframes_dropped_incomplete,omitempty"`
 	// JPEG only: frames no viewer took because every viewer was behind.
@@ -343,6 +365,15 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 		return
 	}
 
+	if s.haveSequence && pkt.SSRC != s.ssrc && s.havePreviousSender &&
+		pkt.SSRC == s.previousSender.ssrc && s.packetsSinceSSRCChange < straySSRCPackets {
+		// The sender a few stray packets interrupted is back.
+		s.restoreSender(s.previousSender)
+		s.havePreviousSender = false
+		s.packetsSinceSSRCChange = straySSRCPackets
+	}
+	s.packetsSinceSSRCChange++
+
 	previousSSRC := s.ssrc
 	s.payloadType = pkt.PayloadType
 	s.updateSequenceGap(pkt, previousSSRC)
@@ -351,6 +382,9 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 		s.resetMediaDiagnostics()
 	} else if s.mediaCodec != videoCodecUnknown && pkt.SSRC != previousSSRC {
 		// A new sender: what the previous one delivered says nothing about it.
+		s.previousSender = s.senderDiagnostics()
+		s.havePreviousSender = true
+		s.packetsSinceSSRCChange = 1
 		s.resetFrameDiagnostics()
 	}
 	s.mediaCodec = codec
@@ -367,9 +401,12 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 			s.jpegHeader, s.haveJPEGHeader = header, true
 		}
 	}
+	// A late packet leaves the newest sequence number in place.
+	if pkt.SSRC != previousSSRC || int16(pkt.SequenceNumber-s.lastSequence) > 0 {
+		s.lastSequence = pkt.SequenceNumber
+		s.lastRTPTimestamp = pkt.Timestamp
+	}
 	s.ssrc = pkt.SSRC
-	s.lastSequence = pkt.SequenceNumber
-	s.lastRTPTimestamp = pkt.Timestamp
 }
 
 func (s *IngestStats) RecordMetadataMessage(messageBytes int, remote net.Addr, payload []byte) {
@@ -451,6 +488,8 @@ func (s *IngestStats) RecordVideoFrameForwarded(keyframe bool) {
 	s.framesForwarded++
 	if keyframe {
 		s.keyframesForwarded++
+		// The stream recovered: a later keyframe loss is a new streak.
+		s.lastRecentError = ""
 	}
 }
 
@@ -477,7 +516,7 @@ func (s *IngestStats) recordFrameIncompleteLocked(keyframe bool) {
 	s.framesDroppedIncomplete++
 	if keyframe {
 		s.keyframesDroppedIncomplete++
-		s.addRecentErrorLocked("keyframe dropped: packets were lost before vf received them")
+		s.addRecentErrorLocked("keyframe dropped: packets were lost or arrived out of order before vf received them")
 	}
 }
 
@@ -637,10 +676,9 @@ func (s *IngestStats) Snapshot(includeVerbose bool, trackAttached bool, now time
 			PacketsDroppedNoTrack: s.droppedNoTrack,
 			WriteErrors:           s.writeErrors,
 
-			FramesForwarded:                s.framesForwarded,
-			FramesDroppedIncomplete:        s.framesDroppedIncomplete,
-			FramesWithheldAwaitingKeyframe: s.framesWithheldAwaitingKeyframe,
-			FramesDroppedBackpressure:      s.jpegFramesDroppedBackpressure,
+			FramesForwarded:           s.framesForwarded,
+			FramesDroppedIncomplete:   s.framesDroppedIncomplete,
+			FramesDroppedBackpressure: s.jpegFramesDroppedBackpressure,
 		},
 		Media:  media,
 		WebRTC: s.snapshotWebRTC(),
@@ -649,6 +687,10 @@ func (s *IngestStats) Snapshot(includeVerbose bool, trackAttached bool, now time
 		keyframesForwarded, keyframesDropped := s.keyframesForwarded, s.keyframesDroppedIncomplete
 		snapshot.Forwarding.KeyframesForwarded = &keyframesForwarded
 		snapshot.Forwarding.KeyframesDroppedIncomplete = &keyframesDropped
+	}
+	if codec == videoCodecH265 {
+		withheld := s.framesWithheldAwaitingKeyframe
+		snapshot.Forwarding.FramesWithheldAwaitingKeyframe = &withheld
 	}
 
 	if includeVerbose {
@@ -703,12 +745,9 @@ func (s *IngestStats) updateSequenceGap(pkt *rtp.Packet, previousSSRC uint32) {
 		s.haveSequence = true
 		return
 	}
-	expected := s.lastSequence + 1
-	if pkt.SequenceNumber != expected {
-		gap := uint16(pkt.SequenceNumber - expected)
-		if gap > 0 {
-			s.sequenceGaps += uint64(gap)
-		}
+	// Only a jump forward is a gap; a late or duplicate packet is behind.
+	if gap := int16(pkt.SequenceNumber - (s.lastSequence + 1)); gap > 0 {
+		s.sequenceGaps += uint64(gap)
 	}
 }
 
@@ -828,6 +867,7 @@ func (s *IngestStats) resetMediaDiagnostics() {
 	s.haveJPEGHeader = false
 	clear(s.nalTypeCounts)
 	clear(s.packetizationModesSeen)
+	s.havePreviousSender = false
 	s.resetFrameDiagnostics()
 }
 
@@ -841,7 +881,37 @@ func (s *IngestStats) resetFrameDiagnostics() {
 	s.framesWithheldAwaitingKeyframe = 0
 	s.keyframesForwarded = 0
 	s.keyframesDroppedIncomplete = 0
+	s.jpegFramesDroppedBackpressure = 0
 	s.largestPacketBytes = 0
+	s.lastRecentError = ""
+}
+
+func (s *IngestStats) senderDiagnostics() senderDiagnostics {
+	return senderDiagnostics{
+		ssrc:                           s.ssrc,
+		lastSequence:                   s.lastSequence,
+		lastRTPTimestamp:               s.lastRTPTimestamp,
+		framesForwarded:                s.framesForwarded,
+		framesDroppedIncomplete:        s.framesDroppedIncomplete,
+		framesWithheldAwaitingKeyframe: s.framesWithheldAwaitingKeyframe,
+		keyframesForwarded:             s.keyframesForwarded,
+		keyframesDroppedIncomplete:     s.keyframesDroppedIncomplete,
+		jpegFramesDroppedBackpressure:  s.jpegFramesDroppedBackpressure,
+		largestPacketBytes:             s.largestPacketBytes,
+	}
+}
+
+func (s *IngestStats) restoreSender(sender senderDiagnostics) {
+	s.ssrc = sender.ssrc
+	s.lastSequence = sender.lastSequence
+	s.lastRTPTimestamp = sender.lastRTPTimestamp
+	s.framesForwarded = sender.framesForwarded
+	s.framesDroppedIncomplete = sender.framesDroppedIncomplete
+	s.framesWithheldAwaitingKeyframe = sender.framesWithheldAwaitingKeyframe
+	s.keyframesForwarded = sender.keyframesForwarded
+	s.keyframesDroppedIncomplete = sender.keyframesDroppedIncomplete
+	s.jpegFramesDroppedBackpressure = sender.jpegFramesDroppedBackpressure
+	s.largestPacketBytes = sender.largestPacketBytes
 }
 
 func (s *IngestStats) snapshotWebRTC() WebRTCSnapshot {
@@ -860,15 +930,17 @@ func (s *IngestStats) addRecentErrorLocked(message string) {
 	if message == "" {
 		return
 	}
-	stamped := fmt.Sprintf("%s %s", time.Now().UTC().Format(time.RFC3339Nano), message)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if len(s.recentErrors) > 0 && message == s.lastRecentError {
 		s.lastRecentErrorRepeats++
-		s.recentErrors[len(s.recentErrors)-1] = fmt.Sprintf("%s (%d times in a row)", stamped, s.lastRecentErrorRepeats)
+		s.recentErrors[len(s.recentErrors)-1] = fmt.Sprintf("%s %s (%d times in a row, last at %s)",
+			s.lastRecentErrorFirstAt, message, s.lastRecentErrorRepeats, now)
 		return
 	}
 	s.lastRecentError = message
 	s.lastRecentErrorRepeats = 1
-	s.recentErrors = append(s.recentErrors, stamped)
+	s.lastRecentErrorFirstAt = now
+	s.recentErrors = append(s.recentErrors, fmt.Sprintf("%s %s", now, message))
 	if len(s.recentErrors) > maxRecentErrors {
 		s.recentErrors = s.recentErrors[len(s.recentErrors)-maxRecentErrors:]
 	}
