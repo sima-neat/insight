@@ -264,6 +264,18 @@ docker exec "$C" bash -c 'cd /workspace/.insight-dev && python3 -m venv .venv &&
 A deploy restarts MediaMTX, so external publishers (a webcam, a test feed) start again; reload the
 browser tab.
 
+**Smoke-testing an installed Insight.** `scripts/smoke-test-installed.sh` checks an installed
+package (its files, their CPU, the server's version, through `scripts/smoke-check-package.py`)
+and a running service (health, the web UI, `/api/openapi.yaml`, and `/api/openapi.json`
+answering 404). `--venv <dir>` starts that virtualenv's `neat-insight` on `--port` (19900) and
+stops it after; `--url <url>` checks one already running. Vulcan CI runs it on every build it
+publishes. In the SDK container, after `insight-admin update <branch>`:
+
+```bash
+docker cp scripts/smoke-test-installed.sh "$C":/tmp/ && docker cp scripts/smoke-check-package.py "$C":/tmp/
+docker exec -u 0 "$C" /tmp/smoke-test-installed.sh --venv /opt/neat-insight/venv --url https://127.0.0.1:9900
+```
+
 **The test feed.** `scripts/test-feed.sh <channel>` runs `neat_insight/tools/metadata_test.py` (the
 `neat-insight-metadata-test` command) in the SDK container: a test pattern on `9000+N` and metadata
 matched to its frames on `9100+N`, until Ctrl-C; options after the channel go to the feed
