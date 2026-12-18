@@ -143,7 +143,7 @@ For H.264 and H.265, `forwarding` also counts frames while a viewer is attached:
 | Signal | Meaning |
 | --- | --- |
 | `keyframes_dropped_incomplete` rising with `media.seen_sps` true and no new keyframe (`media.idr_count` for H.264, `media.keyframe_count` for H.265) | Each keyframe's parameter sets or small fragments arrive, but some of its full-size fragments never do. |
-| `rtp.largest_packet_bytes` below the sender's packet size (Neat sends at most 1200 bytes; older senders 1400) | The network path drops full-size datagrams. A tunnel MTU of 1280 (CloudEx) loses every datagram above 1252 bytes of RTP. Lower the sender's RTP packet size. |
+| `rtp.largest_packet_bytes` below the sender's packet size (1200 bytes for Neat builds that include sima-neat/core#1776, 1400 for earlier builds and GStreamer's default) | The network path drops full-size datagrams. A tunnel MTU of 1280 (CloudEx) loses every datagram above 1252 bytes of RTP. Lower the sender's RTP packet size. |
 | `diagnostics.socket_overflow_drops` rising (Linux only) | The kernel discarded datagrams on vf's socket, almost always because its receive buffer was full. `diagnostics.socket_receive_buffer_bytes` is the buffer the kernel granted, capped by `net.core.rmem_max` (Linux's own `SO_RCVBUF` reports twice this). |
 
 `rtp.largest_packet_bytes` counts the RTP packet, the UDP payload; IPv4 and UDP add 28 bytes on the wire.
