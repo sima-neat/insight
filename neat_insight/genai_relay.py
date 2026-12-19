@@ -59,6 +59,12 @@ _REQUEST_HEADERS = ("Content-Type", "Accept", "Last-Event-ID")
 _RESPONSE_HEADERS = ("Content-Type", "Content-Disposition", "Cache-Control", "Content-Length")
 # Control characters and spaces: http.client refuses them in a host.
 _BAD_HOST_CHARS = re.compile(r"[\x00-\x20\x7f]")
+# Older Studio versions give the same recovery advice for active and failed downloads.
+_LEGACY_DOWNLOADING_SUFFIX = (
+    " cannot be loaded — download is incomplete (a download is still in progress). "
+    "Re-download it from Add Model."
+)
+_MAX_LOAD_REFUSAL = 64 * 1024
 
 
 def _cfg_path() -> Path:
@@ -195,6 +201,20 @@ def _normalize_url(raw: str) -> Optional[str]:
     except ValueError:
         return None
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _reword_load_refusal(body: bytes) -> bytes:
+    """Correct the advice only for the known mid-download error."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, str) or not error.endswith(_LEGACY_DOWNLOADING_SUFFIX):
+        return body
+    name = error.removesuffix(_LEGACY_DOWNLOADING_SUFFIX)
+    payload["error"] = f"{name} is still downloading. Wait for it to finish, then try again."
+    return json.dumps(payload).encode()
 
 
 def is_allowed_path(subpath: str) -> bool:
@@ -340,6 +360,18 @@ def relay_to_board(subpath: str):
     for name, value in upstream.getheaders():
         if name.lower().startswith("x-"):
             response.headers[name] = value
+
+    refused_load = request.method == "POST" and subpath == "models/load" and upstream.status == 400
+    if refused_load and upstream.length is not None and upstream.length <= _MAX_LOAD_REFUSAL:
+        # A refused load is a short JSON message: read it whole to reword it.
+        response.direct_passthrough = False
+        try:
+            body = response.get_data()
+        except ConnectionAbortedError:
+            return _json_error("GenAI Studio closed the load response early.", 502, "truncated")
+        reworded = _reword_load_refusal(body)
+        if reworded != body:
+            response.set_data(reworded)  # also recalculates Content-Length
     response.headers["X-Accel-Buffering"] = "no"
     response.call_on_close(conn.close)
     return response
