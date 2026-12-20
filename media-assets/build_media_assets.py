@@ -1118,6 +1118,23 @@ def validate_source_licenses(sources: list[dict[str, Any]]) -> None:
         )
 
 
+def backfill_source_licenses(
+    index_sources: dict[str, dict[str, Any]], manifest_sources: list[dict[str, Any]]
+) -> None:
+    """Give every indexed source the license fields sources.json states for it.
+
+    An update filtered with --source-id keeps the other sources as the existing index
+    has them, and an index published before these fields existed has none.
+    """
+    for source in manifest_sources:
+        source_id = str(source["id"])
+        if source_id in index_sources:
+            index_sources[source_id] = {
+                **index_sources[source_id],
+                **{field: source[field] for field in SOURCE_LICENSE_FIELDS},
+            }
+
+
 def source_index_record(source: dict[str, Any], base_url: str) -> dict[str, Any]:
     record = {
         "id": source["id"],
@@ -1300,7 +1317,10 @@ def main() -> int:
 
     config = load_json(args.sources)
     base_url = str(config.get("base_url", "")).strip()
-    sources = list(config.get("sources", []))
+    manifest_sources = list(config.get("sources", []))
+    # The index names every source, so check them all, not only the selected ones.
+    validate_source_licenses(manifest_sources)
+    sources = list(manifest_sources)
     if args.source_id:
         selected = set(args.source_id)
         sources = [source for source in sources if source.get("id") in selected]
@@ -1309,7 +1329,6 @@ def main() -> int:
             raise SystemExit(f"Unknown source id(s): {', '.join(sorted(missing))}")
     if not sources and not args.allow_empty_sources:
         raise SystemExit("No sources selected")
-    validate_source_licenses(sources)
     renditions = list(RENDITIONS)
     if args.profile:
         selected_profiles = set(args.profile)
@@ -1343,7 +1362,7 @@ def main() -> int:
     shard_source_ids: set[str] = set()
     manifest_source_ids = {
         str(source.get("id"))
-        for source in config.get("sources", [])
+        for source in manifest_sources
         if source.get("id")
     }
     removed_assets: list[dict[str, Any]] = []
@@ -1484,6 +1503,7 @@ def main() -> int:
         }
     else:
         index_sources = dict(merged_index_sources)
+    backfill_source_licenses(index_sources, manifest_sources)
     for source in sources:
         index_sources[source["id"]] = source
     if args.shard_index:

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import subprocess
 import sys
 import tempfile
@@ -471,6 +472,82 @@ class SourceLicenseTests(unittest.TestCase):
         self.assertTrue(
             build_media_assets.source_record_changed(renamed, published, base_url)
         )
+
+    def run_filtered_index_update(self, root, manifest_sources, published_sources):
+        """Run --index-only --source-id sample against an index without license fields."""
+        base_url = "https://example.com/raw/"
+        license_fields = build_media_assets.SOURCE_LICENSE_FIELDS
+        old_records = [
+            {
+                key: value
+                for key, value in build_media_assets.source_index_record(
+                    source, base_url
+                ).items()
+                if key not in license_fields
+            }
+            for source in published_sources
+        ]
+        manifest = root / "sources.json"
+        existing = root / "existing.json"
+        manifest.write_text(
+            json.dumps({"base_url": base_url, "sources": manifest_sources})
+        )
+        existing.write_text(json.dumps({"sources": old_records, "assets": []}))
+        argv = [
+            "build_media_assets.py",
+            "--sources",
+            str(manifest),
+            "--output",
+            str(root / "out"),
+            "--existing-index",
+            str(existing),
+            "--index-only",
+            "--source-id",
+            "sample",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(build_media_assets, "validate_tool"),
+            mock.patch.object(
+                build_media_assets,
+                "available_ffmpeg_encoders",
+                return_value={"libx264", "libx265"},
+            ),
+        ):
+            self.assertEqual(build_media_assets.main(), 0)
+        index = json.loads((root / "out" / "index.json").read_text())
+        return {source["id"]: source for source in index["sources"]}
+
+    def test_filtered_update_backfills_licenses_in_an_older_index(self):
+        other = dict(
+            self.SOURCE,
+            id="other",
+            source_url="https://example.com/other",
+            license="CC0-1.0",
+            attribution="Other Author",
+        )
+        removed = dict(self.SOURCE, id="removed")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sources = self.run_filtered_index_update(
+                Path(temp_dir), [self.SOURCE, other], [self.SOURCE, other, removed]
+            )
+
+        self.assertEqual(set(sources), {"sample", "other", "removed"})
+        self.assertEqual(sources["sample"]["license"], "CC-BY-4.0")
+        self.assertEqual(sources["other"]["source_url"], "https://example.com/other")
+        self.assertEqual(sources["other"]["license"], "CC0-1.0")
+        self.assertEqual(sources["other"]["attribution"], "Other Author")
+        self.assertEqual(sources["other"]["title"], "Sample")
+
+    def test_filtered_update_rejects_an_unselected_source_without_a_license(self):
+        other = dict(self.SOURCE, id="other", license="")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(SystemExit) as raised:
+                self.run_filtered_index_update(
+                    Path(temp_dir), [self.SOURCE, other], [self.SOURCE, other]
+                )
+
+        self.assertIn("other: missing license", str(raised.exception))
 
 
 if __name__ == "__main__":
