@@ -1290,7 +1290,8 @@ test('reply settings: the default prompt, a custom one with the picture note, an
   assert.equal(DEFAULT_SYSTEM_PROMPT, base)
   assert.equal(systemPromptFor({ picture: 'current' }), `${base} The user's current message includes an image. Answer using what you see in it.`)
   assert.equal(systemPromptFor({ picture: 'earlier' }), `${base} An earlier message in this conversation includes an image. Answer questions about it using what you see in it.`)
-  assert.match(systemPromptFor({ custom: '   ' }), /^You are a helpful assistant\. Answer clearly.*No image is attached.*Never describe an image you were not given\.$/)
+  assert.equal(systemPromptFor({ custom: '   ' }), `${base} Answer text questions directly. Only if the user asks what you see in a ` +
+    'picture or camera view, ask them to attach an image. Never invent visual details.')
   // The field shows the default as its text: sending it is the same as sending nothing.
   for (const picture of ['current', 'earlier', 'none']) {
     assert.equal(systemPromptFor({ custom: DEFAULT_SYSTEM_PROMPT, picture }), systemPromptFor({ picture }))
@@ -1356,7 +1357,7 @@ test('chat requests carry max_tokens and the system prompt; the documents only w
     await streamChat({ model: 'm', messages, maxTokens: 1024, onDelta: () => {} })
     assert.equal(sent.url, '/api/genai/v1/chat/completions')
     assert.equal(sent.body.max_tokens, 1024)
-    assert.equal(sent.body.messages[0].content, "Be brief. No image is attached to the current message. If the user asks about an image, photo, camera or what you see, say that no image was provided and ask them to attach one or use the camera. Never describe an image you were not given.")
+    assert.equal(sent.body.messages[0].content, systemPromptFor({ custom: 'Be brief.' }), 'the system prompt is sent as built')
   } finally {
     globalThis.fetch = realFetch
   }

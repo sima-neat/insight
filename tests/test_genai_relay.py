@@ -15,6 +15,14 @@ from neat_insight.board.target import BoardTarget
 # A JPEG's first and last bytes, with bytes that are not valid UTF-8 between.
 _JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + bytes(range(256)) + b"\xff\xd9"
 
+# The board's refusals to load a model, as GenAI Studio words them, by model name.
+_LOAD_REFUSALS = {
+    "Qwen": "'Qwen' cannot be loaded — download is incomplete (a download is still in progress). "
+    "Re-download it from Add Model.",
+    "damaged": "'damaged' cannot be loaded — incomplete weight file: model.elf. "
+    "Re-download it from Add Model.",
+}
+
 
 class _FakeStudio(BaseHTTPRequestHandler):
     """A stand-in for the board's GenAI Studio backend (plain HTTP)."""
@@ -85,7 +93,20 @@ class _FakeStudio(BaseHTTPRequestHandler):
                 {"X-ASR-Model": "whisper-small", "X-Elapsed-Time": "0.4"},
             )
         elif self.path == "/models/load":
-            self._send_json(409, {"error": "Another model is loading"})
+            name = json.loads(body or b"{}").get("name")
+            if name in _LOAD_REFUSALS:
+                self._send_json(400, {"error": _LOAD_REFUSALS[name]}, {"X-Request-Id": "r1"})
+            elif name == "hang-up":
+                # A refusal that promises more than it sends.
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"error": "')
+                self.wfile.flush()
+                self.close_connection = True
+            else:
+                self._send_json(409, {"error": "Another model is loading"})
         elif self.path == "/v1/audio/speech":
             # Promise 100 bytes, send 10, hang up: the board dying mid-reply.
             self.send_response(200)
@@ -337,6 +358,19 @@ class GenaiRelayTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.get_json(), {"error": "Another model is loading"})
 
+    def test_a_load_refused_mid_download_asks_to_wait_and_other_refusals_pass_through(self):
+        self._configure(url=self.board)
+        for name, error in (
+            ("Qwen", "'Qwen' is still downloading. Wait for it to finish, then try again."),
+            ("damaged", _LOAD_REFUSALS["damaged"]),
+        ):
+            with self.subTest(name=name):
+                response = self.client.post("/api/genai/models/load", json={"name": name})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.get_json(), {"error": error})
+                self.assertEqual(response.headers["Content-Length"], str(len(response.data)))
+                self.assertEqual(response.headers["X-Request-Id"], "r1")
+
     def test_a_board_that_hangs_up_mid_reply_is_not_passed_on_as_complete(self):
         self._configure(url=self.board)
         for path, payload in (("/api/genai/v1/audio/speech", {"input": "hi"}),
@@ -346,6 +380,10 @@ class GenaiRelayTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 with self.assertRaises(ConnectionAbortedError):
                     response.get_data()
+        # A refused load is read whole, so its truncation is reported up front.
+        response = self.client.post("/api/genai/models/load", json={"name": "hang-up"})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.get_json()["reason"], "truncated")
 
     def test_a_saved_address_that_does_not_parse_is_refused_as_json(self):
         for stored in ("https://[foo", "https://board:abc", "board:5000"):

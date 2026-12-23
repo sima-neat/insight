@@ -31,13 +31,14 @@ export function systemPromptNote(text) {
 // The tab knows whether the message carries a picture, so it says so: a small
 // vision model left to judge that itself answered "no image was provided" to
 // some questions that had one, and invented a scene for others that had none.
-// The sentence is added to the user's own prompt too.
+// Without a picture, saying none is attached made it disclaim images in plain
+// chat. The sentence is added to the user's own prompt too.
 const PICTURE_NOTES = {
   current: "The user's current message includes an image. Answer using what you see in it.",
   earlier: 'An earlier message in this conversation includes an image. Answer questions about it using what you see in it.',
   none:
-    'No image is attached to the current message. If the user asks about an image, photo, camera or ' +
-    'what you see, say that no image was provided and ask them to attach one or use the camera. Never describe an image you were not given.'
+    'Answer text questions directly. Only if the user asks what you see in a picture or camera view, ' +
+    'ask them to attach an image. Never invent visual details.'
 }
 
 // picture: 'current' (this message has one), 'earlier' (an earlier one is sent
