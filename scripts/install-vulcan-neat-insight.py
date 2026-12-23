@@ -14,17 +14,21 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-import venv
 from pathlib import Path
 
 
 DEFAULT_VENV_DIR = Path.home() / ".simaai" / "neat-insight" / "venv"
 MANIFEST_NAME = "neat_insight_vulcan_manifest.json"
+MIN_PYTHON = (3, 10)
+PYTHON_CANDIDATES = ("python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3")
+# sima-cli may run the installer without Homebrew on PATH.
+EXTRA_PYTHON_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
 def _venv_python(venv_dir: Path) -> Path:
@@ -33,11 +37,59 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+def _python_version(python_bin: str | Path) -> tuple[int, int] | None:
+    try:
+        result = subprocess.run(
+            [str(python_bin), "-c", "import sys; print(*sys.version_info[:2])"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        major, minor = result.stdout.split()
+        return int(major), int(minor)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+
+
+def _has_module(python_bin: str | Path, module: str) -> bool:
+    return subprocess.run([str(python_bin), "-c", f"import {module}"], capture_output=True).returncode == 0
+
+
+def _find_python() -> str:
+    if sys.version_info[:2] >= MIN_PYTHON:
+        return sys.executable
+    for name in PYTHON_CANDIDATES:
+        for candidate in (shutil.which(name), *(Path(directory) / name for directory in EXTRA_PYTHON_DIRS)):
+            version = _python_version(candidate) if candidate else None
+            # Debian and Ubuntu ship Python without ensurepip, which venv needs.
+            if version and version >= MIN_PYTHON and _has_module(candidate, "ensurepip"):
+                return str(candidate)
+    found = ".".join(str(part) for part in sys.version_info[:2])
+    raise RuntimeError(
+        f"neat-insight needs Python 3.10 or newer, but this installer runs on Python {found} "
+        f"({sys.executable}) and no Python 3.10 or newer that can create a venv was found. "
+        "Install one (on macOS: brew install python@3.11) and rerun the installation."
+    )
+
+
 def _ensure_venv(venv_dir: Path) -> Path:
     python_bin = _venv_python(venv_dir)
-    if not python_bin.exists():
-        venv_dir.parent.mkdir(parents=True, exist_ok=True)
-        venv.EnvBuilder(with_pip=True).create(str(venv_dir))
+    # lexists: a venv whose base Python was removed (e.g. a Homebrew upgrade) has a dangling symlink.
+    exists = os.path.lexists(python_bin)
+    if exists:
+        version = _python_version(python_bin)
+        if version and version >= MIN_PYTHON and _has_module(python_bin, "pip"):
+            return python_bin
+        if not (venv_dir / "pyvenv.cfg").is_file():
+            raise RuntimeError(
+                f"{venv_dir} is not a virtual environment. Set NEAT_INSIGHT_VENV_DIR to another directory."
+            )
+    command = [_find_python(), "-m", "venv", str(venv_dir)]
+    if exists:
+        print(f"Rebuilding {venv_dir}: its Python is older than 3.10 or does not work.")
+        command.insert(3, "--clear")
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(command, check=True)
     return python_bin
 
 
