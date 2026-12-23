@@ -35,6 +35,10 @@ class RenditionError(RuntimeError):
     """A rendition could not be created or validated."""
 
 
+class UnreadableMedia(RenditionError):
+    """ffprobe ran on the file and found no readable video in it."""
+
+
 class UnsupportedRendition(RenditionError):
     """The source cannot have an FPS rendition (MJPEG or unknown codec)."""
 
@@ -313,14 +317,16 @@ def probe_video(path: Path) -> dict:
         raise RenditionError(f"ffprobe timed out after {exc.timeout:.0f} s probing {path.name}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
-        raise RenditionError(f"ffprobe failed for {path.name}: {detail or result.returncode}")
+        # A negative status means a signal killed ffprobe, which says nothing about the file.
+        error = UnreadableMedia if result.returncode > 0 else RenditionError
+        raise error(f"ffprobe failed for {path.name}: {detail or result.returncode}")
     try:
         data = json.loads(result.stdout or "{}")
     except json.JSONDecodeError as exc:
         raise RenditionError(f"ffprobe returned invalid JSON for {path.name}: {exc}") from exc
     streams = data.get("streams") or []
     if not streams or not isinstance(streams[0], dict):
-        raise RenditionError(f"{path.name} has no video stream")
+        raise UnreadableMedia(f"{path.name} has no video stream")
     stream = dict(streams[0])
     container = data.get("format") if isinstance(data.get("format"), dict) else {}
     if _float_or_none(stream.get("duration")) is None:
@@ -412,7 +418,7 @@ def source_infos(index_path: Path, media_dir: Path, rel_paths: list[str]) -> dic
             # poll would stall the Streaming tab for as long as the broken file stays assigned.
             # The file is probed again once it changes; start/prepare still raise for it.
             logging.debug("Cannot probe the media source %s: %s", rel_path, exc)
-            probed[rel_path] = (stat, {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "native_fps": None, "width": None, "height": None, "duration": None, "probe_error": str(exc)[:200], "probe_failed_at": time.time()})
+            probed[rel_path] = (stat, {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "native_fps": None, "width": None, "height": None, "duration": None, "probe_error": str(exc)[:200], "probe_failed_at": time.time(), "unreadable": isinstance(exc, UnreadableMedia)})
             continue
         probed[rel_path] = (stat, _source_entry(stat, stream))
     if probed:
@@ -452,6 +458,22 @@ def cached_source_infos(index_path: Path, media_dir: Path, rel_paths: list[str])
         else:
             unprobed.append(rel_path)
     return infos, unprobed
+
+
+def unreadable_sources(index_path: Path, media_dir: Path) -> set[str]:
+    """Relative paths whose current content a cached probe found unreadable. Never probes."""
+    with _index_lock:
+        cached = load_index(index_path)["sources"]
+    unreadable = set()
+    for rel_path, entry in cached.items():
+        if not isinstance(entry, dict) or not entry.get("unreadable"):
+            continue
+        try:
+            if _stat_matches(entry, (media_dir / rel_path).stat()):
+                unreadable.add(rel_path)
+        except OSError:
+            continue
+    return unreadable
 
 
 # Background probes for the sources listing: one worker, so at most one listing probe runs at a

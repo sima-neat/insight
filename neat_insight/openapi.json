@@ -343,7 +343,7 @@
       "post": {
         "tags": ["Media imports"],
         "summary": "Upload media or a media archive",
-        "description": "Uploads one local file using multipart field `file`. Archives (`zip`, `tar`, `gz`, and `tar.gz`) are safely extracted inside the media library, and compatible MP4 files may be optimized for browser playback after upload. The response is a plain-text progress stream, so clients should consume it through the final line rather than treating the first bytes as completion.",
+        "description": "Uploads one local file using multipart field `file`. Archives (`zip`, `tar`, `gz`, and `tar.gz`) are safely extracted inside the media library, and compatible MP4 files may be optimized for browser playback after upload. The response is a plain-text progress stream, so clients should consume it through the final line rather than treating the first bytes as completion. The final line is `Upload complete.` on success; when FFmpeg cannot convert one or more MP4 files it starts with `Upload failed:` and names them. Those files stay in the library.",
         "operationId": "uploadMedia",
         "x-codeSamples": [
           {
@@ -458,7 +458,7 @@
       "get": {
         "tags": ["Media sources"],
         "summary": "List assignable media files",
-        "description": "Returns a flat, sorted list of media-library paths whose extensions are supported by the source streamer. Use these exact relative paths in the assignment endpoint; the broader media tree can contain files that are inspectable but not streamable.",
+        "description": "Returns a flat, sorted list of media-library paths whose extensions are supported by the source streamer, without files that ffprobe is known to be unable to read. Use these exact relative paths in the assignment endpoint; the broader media tree can contain files that are inspectable but not streamable.",
         "operationId": "listMediaSourceVideos",
         "responses": {
           "200": {
@@ -1753,7 +1753,7 @@
           "name": {"type": "string", "description": "Final filename or directory name displayed to the user."},
           "path": {"type": "string", "description": "Relative media-library path accepted by other media endpoints."},
           "type": {"type": "string", "enum": ["file", "folder"], "description": "Whether the node contains media bytes or nested nodes."},
-          "streamable": {"type": "boolean", "description": "Present on files: whether the media-source streamer accepts this file by its extension. Files with `false` are hidden from Insight's media selectors."},
+          "streamable": {"type": "boolean", "description": "Present on files: whether the media-source streamer accepts this file by its extension. It is also `false` for a file that ffprobe is known to be unable to read. Files with `false` are hidden from Insight's media selectors."},
           "streamable_count": {"type": "integer", "minimum": 0, "description": "Present on folders: number of streamable files anywhere beneath the folder, used for the folder badge in the media selector."},
           "children": {"type": "array", "description": "Recursive children for a folder; omitted for files.", "items": {"$ref": "#/components/schemas/MediaTreeNode"}}
         }
