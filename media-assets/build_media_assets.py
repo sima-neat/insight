@@ -1094,14 +1094,58 @@ def index_sources_by_id(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return sources
 
 
+# Where a source video came from and the terms it is published under. Every
+# source must state them before it is converted and published.
+SOURCE_LICENSE_FIELDS: tuple[str, ...] = ("source_url", "license", "attribution")
+
+
+def validate_source_licenses(sources: list[dict[str, Any]]) -> None:
+    problems = []
+    for source in sources:
+        missing = [
+            field
+            for field in SOURCE_LICENSE_FIELDS
+            if not isinstance(source.get(field), str) or not source[field].strip()
+        ]
+        if missing:
+            problems.append(
+                f"{source.get('id', '<unknown>')}: missing {', '.join(missing)}"
+            )
+    if problems:
+        raise SystemExit(
+            "Every source in sources.json must name where it came from and its license "
+            "before it is published:\n  " + "\n  ".join(problems)
+        )
+
+
+def backfill_source_licenses(
+    index_sources: dict[str, dict[str, Any]], manifest_sources: list[dict[str, Any]]
+) -> None:
+    """Give every indexed source the license fields sources.json states for it.
+
+    An update filtered with --source-id keeps the other sources as the existing index
+    has them, and an index published before these fields existed has none.
+    """
+    for source in manifest_sources:
+        source_id = str(source["id"])
+        if source_id in index_sources:
+            index_sources[source_id] = {
+                **index_sources[source_id],
+                **{field: source[field] for field in SOURCE_LICENSE_FIELDS},
+            }
+
+
 def source_index_record(source: dict[str, Any], base_url: str) -> dict[str, Any]:
-    return {
+    record = {
         "id": source["id"],
         "title": source.get("title", source["id"]),
         "description": source.get("description", ""),
         "file": source.get("file", source_filename(source)),
         "url": source_url(source, base_url),
     }
+    for field in SOURCE_LICENSE_FIELDS:
+        record[field] = source.get(field, "")
+    return record
 
 
 def source_record_changed(
@@ -1110,9 +1154,12 @@ def source_record_changed(
     if existing_source is None:
         return False
     current = source_index_record(source, base_url)
+    # Asset records do not carry the license fields, so a license-only edit
+    # updates the source record without re-reading every published rendition.
     return any(
         str(existing_source.get(key, "")) != str(current.get(key, ""))
         for key in current
+        if key not in SOURCE_LICENSE_FIELDS
     )
 
 
@@ -1270,7 +1317,10 @@ def main() -> int:
 
     config = load_json(args.sources)
     base_url = str(config.get("base_url", "")).strip()
-    sources = list(config.get("sources", []))
+    manifest_sources = list(config.get("sources", []))
+    # The index names every source, so check them all, not only the selected ones.
+    validate_source_licenses(manifest_sources)
+    sources = list(manifest_sources)
     if args.source_id:
         selected = set(args.source_id)
         sources = [source for source in sources if source.get("id") in selected]
@@ -1312,7 +1362,7 @@ def main() -> int:
     shard_source_ids: set[str] = set()
     manifest_source_ids = {
         str(source.get("id"))
-        for source in config.get("sources", [])
+        for source in manifest_sources
         if source.get("id")
     }
     removed_assets: list[dict[str, Any]] = []
@@ -1453,6 +1503,7 @@ def main() -> int:
         }
     else:
         index_sources = dict(merged_index_sources)
+    backfill_source_licenses(index_sources, manifest_sources)
     for source in sources:
         index_sources[source["id"]] = source
     if args.shard_index:
