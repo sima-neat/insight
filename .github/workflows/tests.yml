@@ -29,6 +29,26 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.24.5"
+          cache: false
+
+      # vf has no committed module: build.sh makes one from webrtc/*.go, so do the same.
+      - name: Go tests (vf)
+        run: |
+          set -euo pipefail
+          module="$(mktemp -d)"
+          cp webrtc/*.go "$module/"
+          cd "$module"
+          go mod init viewer
+          go mod tidy
+          go vet ./...
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+          go test -race -count=1 ./...
+
       - name: Install FFmpeg
         run: |
           set -euo pipefail
