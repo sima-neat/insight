@@ -229,3 +229,71 @@ func TestFramesWithheldIsReportedForH265Only(t *testing.T) {
 		}
 	}
 }
+
+// The sequences from the QA probe on insight#280: only a packet that never
+// arrives is a gap.
+func TestSequenceGapsCountOnlyPacketsThatNeverArrive(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		sequences []uint16
+		gaps      uint64
+		last      uint16
+	}{
+		{"in order", []uint16{100, 101, 102, 103, 104, 105}, 0, 105},
+		{"one pair swapped", []uint16{100, 101, 103, 102, 104, 105}, 0, 105},
+		{"one duplicate", []uint16{100, 101, 101, 102, 103, 104}, 0, 104},
+		{"one lost", []uint16{100, 101, 103, 104, 105}, 1, 105},
+		{"across the 16-bit wrap", []uint16{65533, 65534, 65535, 0, 1, 2}, 0, 2},
+		{"lost, then a duplicate", []uint16{100, 102, 102, 103}, 1, 103},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stats := NewIngestStats(0, 9000, 9100)
+			for i, sequence := range tt.sequences {
+				pkt := testRTPPacketForCodec(t, h264RTPPayloadType, sequence, 3000*uint32(i), true, []byte{0x41, 0x9a})
+				stats.RecordRTPPacket(pkt.packet, len(pkt.raw), nil)
+			}
+			snapshot := stats.Snapshot(true, false, time.Now())
+			if snapshot.Diagnostics.EstimatedSequenceGaps != tt.gaps || snapshot.RTP.LastSequenceNumber != tt.last {
+				t.Fatalf("expected %d gaps and last sequence %d, got %d and %d", tt.gaps, tt.last,
+					snapshot.Diagnostics.EstimatedSequenceGaps, snapshot.RTP.LastSequenceNumber)
+			}
+		})
+	}
+}
+
+// A sender restarts its sequence and clock with the same SSRC. Its new packets
+// are the newest, and a loss after the restart still counts.
+func TestSameSSRCRestartRebasesSequenceGaps(t *testing.T) {
+	stats := NewIngestStats(0, 9000, 9100)
+	send := func(sequence uint16, timestamp uint32) {
+		pkt := testRTPPacketForCodec(t, h264RTPPayloadType, sequence, timestamp, true, []byte{0x41, 0x9a})
+		stats.RecordRTPPacket(pkt.packet, len(pkt.raw), nil)
+	}
+	send(20000, 9_000_000)
+	send(20001, 9_003_000)
+	send(0, 0) // restart
+	send(1, 3000)
+	send(3, 9000) // 2 lost
+
+	snapshot := stats.Snapshot(true, false, time.Now())
+	if snapshot.Diagnostics.EstimatedSequenceGaps != 1 || snapshot.RTP.LastSequenceNumber != 3 {
+		t.Fatalf("expected the restart rebased and one gap after it: gaps %d, last %d",
+			snapshot.Diagnostics.EstimatedSequenceGaps, snapshot.RTP.LastSequenceNumber)
+	}
+}
+
+// A stray SSRC sends the first packet of a unit it never finishes. When the
+// sender resumes, that unfinished unit is not its own, so its next frames are
+// intact.
+func TestStrayUnfinishedUnitDoesNotBreakTheResumedSender(t *testing.T) {
+	channel, _, send := newTestIngest(t, videoCodecH265)
+	send(testRTPPacket(t, 10, 9000, true, []byte{0x26, 0x01})) // IRAP
+	send(withSSRC(t, []testRTP{h265FU(t, 700, 50000, false, 0x80|1)}, 999)...)
+	send(testRTPPacket(t, 11, 12000, true, []byte{0x02, 0x01}))
+	send(testRTPPacket(t, 12, 15000, true, []byte{0x02, 0x01}))
+
+	forwarding := channel.Stats.Snapshot(false, true, time.Now()).Forwarding
+	if forwarding.FramesForwarded != 3 || forwarding.FramesDroppedIncomplete != 0 || withheld(forwarding) != 0 {
+		t.Fatalf("expected the IRAP and both deltas forwarded: %#v", forwarding)
+	}
+}

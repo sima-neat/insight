@@ -79,6 +79,12 @@ type IngestStats struct {
 	lastRTPTimestamp uint32
 	haveSequence     bool
 	sequenceGaps     uint64
+	// The first sequence number of the current baseline, and the numbers
+	// received within lateSequenceWindow of the newest, to tell a late packet
+	// that fills a counted gap from a duplicate.
+	sequenceBase       uint16
+	recentSequences    [lateSequenceWindow]uint16
+	recentSequenceSeen [lateSequenceWindow]bool
 
 	haveTransit bool
 	lastTransit int64
@@ -376,7 +382,7 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 
 	previousSSRC := s.ssrc
 	s.payloadType = pkt.PayloadType
-	s.updateSequenceGap(pkt, previousSSRC)
+	newest := s.updateSequenceGap(pkt, previousSSRC)
 	s.updateJitter(pkt, now)
 	if s.mediaCodec != videoCodecUnknown && codec != s.mediaCodec {
 		s.resetMediaDiagnostics()
@@ -402,7 +408,7 @@ func (s *IngestStats) RecordRTPPacket(pkt *rtp.Packet, packetBytes int, remote n
 		}
 	}
 	// A late packet leaves the newest sequence number in place.
-	if pkt.SSRC != previousSSRC || int16(pkt.SequenceNumber-s.lastSequence) > 0 {
+	if newest {
 		s.lastSequence = pkt.SequenceNumber
 		s.lastRTPTimestamp = pkt.Timestamp
 	}
@@ -740,15 +746,50 @@ func (s *IngestStats) snapshotMetadataLocked(now time.Time) MetadataSnapshot {
 	}
 }
 
-func (s *IngestStats) updateSequenceGap(pkt *rtp.Packet, previousSSRC uint32) {
+// updateSequenceGap counts the sequence numbers skipped by a jump forward, and
+// takes one back when a late packet fills a counted gap, so reordering is not
+// loss. It reports whether pkt is the sender's newest packet. As in the
+// forwarder, a packet behind by more than lateSequenceWindow numbers or a
+// second of media is a restart of the sender's sequence, which starts a new
+// baseline.
+func (s *IngestStats) updateSequenceGap(pkt *rtp.Packet, previousSSRC uint32) bool {
+	sequence := pkt.SequenceNumber
 	if !s.haveSequence || pkt.SSRC != previousSSRC {
 		s.haveSequence = true
-		return
+		s.rebaseSequence(sequence)
+		return true
 	}
-	// Only a jump forward is a gap; a late or duplicate packet is behind.
-	if gap := int16(pkt.SequenceNumber - (s.lastSequence + 1)); gap > 0 {
-		s.sequenceGaps += uint64(gap)
+	ahead := int16(sequence - s.lastSequence)
+	age := int32(s.lastRTPTimestamp - pkt.Timestamp)
+	switch {
+	case ahead > 0:
+		s.sequenceGaps += uint64(ahead - 1)
+		s.markSequenceReceived(sequence)
+		return true
+	case ahead > -lateSequenceWindow && age >= -lateTimestampWindow && age <= lateTimestampWindow:
+		slot := sequence % lateSequenceWindow
+		duplicate := ahead == 0 || (s.recentSequenceSeen[slot] && s.recentSequences[slot] == sequence)
+		if !duplicate && int16(sequence-s.sequenceBase) > 0 && s.sequenceGaps > 0 {
+			s.sequenceGaps--
+		}
+		s.markSequenceReceived(sequence)
+		return false
+	default:
+		s.rebaseSequence(sequence)
+		return true
 	}
+}
+
+func (s *IngestStats) rebaseSequence(sequence uint16) {
+	s.sequenceBase = sequence
+	clear(s.recentSequenceSeen[:])
+	s.markSequenceReceived(sequence)
+}
+
+func (s *IngestStats) markSequenceReceived(sequence uint16) {
+	slot := sequence % lateSequenceWindow
+	s.recentSequences[slot] = sequence
+	s.recentSequenceSeen[slot] = true
 }
 
 func (s *IngestStats) updateJitter(pkt *rtp.Packet, now time.Time) {

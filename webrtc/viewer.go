@@ -356,7 +356,7 @@ const (
 	// A packet less than this far behind the expected sequence number is late;
 	// farther back, the sender restarted its sequence.
 	lateSequenceWindow = 256
-	// Nor is one whose timestamp is more than a second behind the newest unit.
+	// Nor is one whose timestamp is more than a second from the newest unit's.
 	lateTimestampWindow = videoRTPClockRate
 	// A new SSRC that sent fewer packets than this before the previous sender
 	// returned was a stray, not a new sender.
@@ -398,11 +398,11 @@ func (b *rtpAccessUnitBuffer) acceptWithOutcome(pkt *rtp.Packet, raw []byte) (rt
 	// already closed or abandoned. It opens no unit and moves no sequence
 	// baseline; otherwise the stream would look broken twice and the late packet
 	// would surface as a phantom lost frame. A sender that restarts its sequence
-	// also restarts its clock, so a packet far behind in time is not late.
+	// also restarts its clock, so a packet a second or more away in time is not late.
 	if b.haveSequence && pkt.SSRC == b.sequenceSSRC && b.ssrc == pkt.SSRC {
 		behind := int16(pkt.SequenceNumber - b.nextSequence)
 		age := int32(b.timestamp - pkt.Timestamp)
-		if behind < 0 && behind > -lateSequenceWindow && age >= 0 && age <= lateTimestampWindow {
+		if behind < 0 && behind > -lateSequenceWindow && age >= -lateTimestampWindow && age <= lateTimestampWindow {
 			inActiveUnit := b.active && pkt.SSRC == b.ssrc && pkt.Timestamp == b.timestamp
 			if !inActiveUnit || b.holdsSequence(pkt.SequenceNumber) {
 				outcome.ignoredLate = true
@@ -545,6 +545,11 @@ func (b *rtpAccessUnitBuffer) switchSender(ssrc uint32) {
 		b.nextSequence = b.previousSender.nextSequence
 		b.waitingForH265RandomAccess = b.previousSender.waitingForH265RandomAccess
 		b.waitingAfterLoss = b.previousSender.waitingAfterLoss
+		// The stray's unfinished unit is no unit of this sender's.
+		if b.active && b.ssrc != ssrc {
+			b.active = false
+			b.packets = b.packets[:0]
+		}
 		b.havePreviousSender = false
 		b.packetsSinceSSRCChange = straySSRCPackets
 		return
