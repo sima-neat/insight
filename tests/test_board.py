@@ -775,6 +775,37 @@ class SshTransportErrorTests(unittest.TestCase):
                 self.transport.exec(["arecord"], timeout=40, cancel_event=cancel)
         open_channel.assert_not_called()
 
+    def test_exit_status_can_arrive_before_the_last_output(self):
+        # A large Sentinel compare reply can still be in transit when python3 exits.
+        channel = mock.Mock(eof_received=False, closed=False)
+        stdout, stderr = [b'{"status":200,'], []
+        channel.recv_ready.side_effect = lambda: bool(stdout)
+        channel.recv.side_effect = lambda size: stdout.pop(0)
+        channel.recv_stderr_ready.side_effect = lambda: bool(stderr)
+        channel.recv_stderr.side_effect = lambda size: stderr.pop(0)
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+
+        def deliver_tail(delay):
+            stdout.append(b'"text":"{}"}')
+            stderr.append(b"warning")
+            channel.eof_received = True
+
+        chunks = []
+        with mock.patch.object(self.transport, "_open_channel", return_value=channel), \
+             mock.patch.object(transport_module.time, "sleep", side_effect=deliver_tail):
+            result = self.transport.exec(["python3"], timeout=5, on_stdout=chunks.append)
+        self.assertEqual(result, ExecResult(0, b'{"status":200,"text":"{}"}', b"warning"))
+        self.assertEqual(b"".join(chunks), result.stdout)
+
+    def test_channel_close_ends_output_without_a_separate_eof(self):
+        channel = mock.Mock(eof_received=False, closed=True)
+        channel.recv_ready.return_value = channel.recv_stderr_ready.return_value = False
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+        with mock.patch.object(self.transport, "_open_channel", return_value=channel):
+            self.assertEqual(self.transport.exec(["true"], timeout=1), ExecResult(0, b"", b""))
+
     def test_output_that_never_pauses_stops_at_the_limit(self):
         # Codex 4188993841: recv_ready() that stays true must not let output grow past the limit.
         channel = mock.Mock()

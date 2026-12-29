@@ -82,12 +82,16 @@ class SentinelSocket:
         except (ValueError, RecursionError):  # deep nesting raises RecursionError, not a decode error
             envelope = None
         if not isinstance(envelope, dict) or ("status" not in envelope and "failure" not in envelope):
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()[:DETAIL_LIMIT]
+            if result.exit_code == 0:
+                detail = {"stdout_bytes": len(result.stdout), "stderr": stderr}
+                raise self._response_error(self.client_errors[RESPONSE][1], detail)
             code, message, hint = self.client_errors[NOT_RUN]
             raise self.error_type(
                 code,
                 message.format(exit_code=result.exit_code),
                 hint=hint,
-                detail=result.stderr.decode("utf-8", errors="replace").strip()[:DETAIL_LIMIT],
+                detail=stderr,
             )
         if envelope.get("failure") == socket_client.TOO_LARGE:
             raise self._too_large()
