@@ -416,6 +416,17 @@ class ClientTests(unittest.TestCase):
         self.client.run("a/b")
         self.assertEqual(self.transport.api_paths[-1], ("GET", "/v1/runs/a%2Fb"))
 
+    def test_incomplete_compare_envelope_after_success_reports_a_response_error(self):
+        partial = b'{"status": 200, "text":'
+        runs = ["test_тест"] + ["a" * i for i in range(1, 8)]
+        for stderr in ("", "warning"):
+            with self.subTest(stderr=stderr):
+                self.transport.exec = lambda *a, **k: ExecResult(0, partial, stderr.encode())
+                error = self.raised(lambda: self.client.compare(runs, raw=True))
+                self.assertEqual((error.code, error.status), ("sentinel_failed", 502))
+                self.assertIn("malformed response envelope", error.message)
+                self.assertEqual(json.loads(error.to_dict()["detail"]), {"stdout_bytes": len(partial), "stderr": stderr})
+
     def test_another_schema_is_refused_rather_than_misread_and_local_boards_use_the_socket(self):
         self.transport.answer("GET", "/v1/health", 200, dict(HEALTH, schema=2))
         error = self.raised()

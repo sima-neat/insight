@@ -499,9 +499,11 @@ class SshTransport:
                 progressed = True
                 if size > MAX_OUTPUT_BYTES:
                     raise _output_too_large(argv)
-            # Exit status is sent after all output, so both buffers are complete once it arrives.
-            if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
-                return ExecResult(channel.recv_exit_status(), b"".join(stdout), b"".join(stderr))
+            # The exit status can arrive while the server still has output to send.
+            # Check both buffers again after EOF in case data arrived during this pass.
+            if channel.exit_status_ready() and (channel.eof_received or channel.closed):
+                if not channel.recv_ready() and not channel.recv_stderr_ready():
+                    return ExecResult(channel.recv_exit_status(), b"".join(stdout), b"".join(stderr))
             if not progressed:
                 time.sleep(min(0.01, self._remaining(deadline, argv, timeout)))
 
