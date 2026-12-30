@@ -41,6 +41,17 @@ class WorkspaceTreeTests(unittest.TestCase):
         names = [child["name"] for child in response.get_json()["children"]]
         self.assertEqual(names, ["app.py"])
 
+    def test_extensionless_utf8_text_split_at_sniff_limit_is_text(self):
+        # Two-byte letters after one ASCII byte: byte 4096 falls inside a letter.
+        data = ("a" + "\u0457" * 3000).encode("utf-8")
+        self.assertEqual(data[workspace_module.TEXT_SNIFF_LIMIT] & 0xC0, 0x80)
+        (self.root / "notes").write_bytes(data)
+
+        response = self.client.get("/api/workspace/file?path=notes")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["kind"], "text")
+
 
 if __name__ == "__main__":
     unittest.main()
