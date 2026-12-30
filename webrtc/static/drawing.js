@@ -339,7 +339,7 @@ function warnDroppedSegment(channelIndex, id, reason) {
   const key = `${channelIndex}:${name}`;
   if (droppedSegmentWarnings.has(key) || droppedSegmentWarnings.size >= 64) return;
   droppedSegmentWarnings.add(key);
-  console.warn(`segmentation: channel ${channelIndex} dropped RLE segment "${name}": ${reason}`);
+  console.warn(`segmentation: channel ${channelIndex} dropped segment "${name}": ${reason}`);
 }
 
 // Runs alternate over the mask flattened column-major and the first run is background.
@@ -514,11 +514,17 @@ window.drawStrategies = {
 
     data.segments.forEach(seg => {
       if ((seg.confidence ?? 1) < threshold) return;
-      if (seg.mask_format !== "polygon" && seg.mask_format !== "rle") return;
+      if (seg.mask_format !== "polygon" && seg.mask_format !== "rle") {
+        warnDroppedSegment(index, seg.id, 'mask_format must be "polygon" or "rle"');
+        return;
+      }
 
       let bbox = Array.isArray(seg.bbox) && seg.bbox.length === 4 ? seg.bbox : null;
       if (seg.mask_format === "polygon") {
-        if (!Array.isArray(seg.mask) || seg.mask.length < 3) return;
+        if (!Array.isArray(seg.mask) || seg.mask.length < 3) {
+          warnDroppedSegment(index, seg.id, "a polygon mask needs an array of at least three [x, y] points");
+          return;
+        }
         if (!bbox) bbox = deriveBboxFromPolygon(seg.mask);
       }
       // Polygon bboxes are derived above, so only RLE can still be missing one.

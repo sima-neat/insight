@@ -317,6 +317,34 @@ test("segment rectangles are drawn only when show_rectangle is boolean true", (t
   }
 });
 
+test("every dropped segment warns once, whatever the mask format", (t) => {
+  const strategies = loadStrategies(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const canvas = { clientWidth: 640, clientHeight: 480 };
+  const video = { videoWidth: 640, videoHeight: 480 };
+  const settings = { general: { showRoi: false }, type: {} };
+  const triangle = [[10, 20], [40, 20], [10, 60]];
+  const segments = [
+    { id: "two-points", mask_format: "polygon", mask: [[10, 20], [40, 20]] },
+    { id: "not-an-array", mask_format: "polygon", mask: { points: triangle } },
+    { id: "misspelled", mask_format: "polygons", bbox: [10, 20, 30, 40], mask: triangle },
+    { id: "absent", bbox: [10, 20, 30, 40], mask: triangle },
+    { id: "rle-no-bbox", mask_format: "rle", mask: { size: [4, 3], counts: [0, 6, 6] } },
+  ];
+
+  for (let frame = 0; frame < 2; frame += 1) {
+    const ctx = recordingContext();
+    strategies.segmentation(ctx, canvas, { segments }, video, 7, { settings });
+    assert.deepEqual(ctx.fills, []);
+    assert.deepEqual(ctx.texts, []);
+  }
+  const warned = warn.mock.calls.map((call) => call.arguments[0]);
+  assert.equal(warned.length, segments.length, JSON.stringify(warned));
+  segments.forEach((segment, i) => {
+    assert.ok(warned[i].startsWith(`segmentation: channel 7 dropped segment "${segment.id}": `), warned[i]);
+  });
+});
+
 test("pose-first and hidden-ROI metadata do not suppress a later visible ROI", (t) => {
   loadStrategies(t, [{ type: "inclusion", points: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }] }]);
   const ctx = recordingContext();
