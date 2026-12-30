@@ -1,3 +1,4 @@
+import codecs
 import fnmatch
 import mimetypes
 import os
@@ -302,7 +303,9 @@ def _looks_like_text_file(path: Path) -> bool:
         return False
 
     try:
-        data.decode("utf-8")
+        # A read that hit the limit may end inside a multi-byte character.
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        decoder.decode(data, final=len(data) < TEXT_SNIFF_LIMIT)
         return True
     except UnicodeDecodeError:
         pass
