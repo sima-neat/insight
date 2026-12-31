@@ -3936,12 +3936,19 @@ def pull_source():
     record = pull_sources.PullRecord(index=index, url=target.url, scheme=target.scheme, host=target.host, path=target.path,
                                      started_at=now, status=pull_sources.status_from_probe(result), error=result.error, probed_at=now,
                                      changing=True)
-    snapshot = _path_snapshot()
+    # The cached snapshot can predate the probe: ask MediaMTX afresh, so a publisher that
+    # connected during the probe is seen and gets the Take over prompt instead of being replaced.
+    snapshot = mediamtx_client.snapshot(fresh=True)
+    if snapshot is None:
+        return _json_error(f"Could not check whether src{index} is still free: the MediaMTX API did not answer. Try again.", 503)
     with _sources_lock:
         became_webcam = any(s.get("index") == index and s.get("type") == SOURCE_TYPE_WEBCAM for s in load_sources())
         moved_on = _slot_generation(index) != generation
-        if moved_on or became_webcam or _pull_record(index) or media_stream_is_running(index) or _external_holder(index, snapshot):
+        if moved_on or became_webcam or _pull_record(index) or media_stream_is_running(index):
             return _json_error(f"src{index} changed while the camera was being checked. Try again.", 409)
+        holder = _external_holder(index, snapshot)
+        if holder:
+            return _external_conflict_error(index, holder)
         # Reserve the slot: from here every route sees it as pulled, while MediaMTX is
         # configured outside the lock. Only this request clears `changing` or drops the record.
         _bump_slot(index)
