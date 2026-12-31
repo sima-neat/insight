@@ -307,6 +307,14 @@ function SettingsCard({ id, icon, title, summary, wide, children }) {
   )
 }
 
+// Why a model's files aren't all on the board yet: it is downloading now, or
+// a download stopped part way. null once they are, and only then can it load
+// (apps#988). `download`: the download in progress, if any.
+function unfinishedDownload(model, download) {
+  if (download && catalogNameFor(download.repoId).toLowerCase() === model.name.toLowerCase()) return 'downloading'
+  return model.complete === false ? 'download incomplete' : null
+}
+
 // A download onto the board: its state, percent and time left, with a bar.
 function DownloadProgress({ download }) {
   if (!download) return null
@@ -911,9 +919,19 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
     }
   }
 
+  // A model whose download hasn't finished can't load: says why, and returns true.
+  function refuseUnfinished(model) {
+    const unfinished = unfinishedDownload(model, download)
+    if (unfinished === 'downloading') onError?.(`${friendlyModelName(model.name)} is still downloading. Load it once the download finishes.`)
+    else if (unfinished) onError?.(`${friendlyModelName(model.name)} isn't fully downloaded, so it can't load.`)
+    return Boolean(unfinished)
+  }
+
   // `unload`: the loaded models the user chose to unload to make room.
+  // Loads only a model the catalog lists now, supported and fully downloaded.
   function loadChatModel(model, unload = []) {
-    if (!allowed.changeChatModel || model.supported === false) return
+    const current = chatModels(status).find((m) => m.name === model.name)
+    if (!allowed.changeChatModel || !current || current.supported === false || refuseUnfinished(current)) return
     const body = unload.length ? { name: model.name, unload } : { name: model.name }
     runModelOp(`Loading ${friendlyModelName(model.name)}`, 'models/load', body)
   }
@@ -983,6 +1001,7 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
       onError?.(model.unsupportedReason || `${friendlyModelName(model.name)} can't run on this board.`)
       return
     }
+    if (refuseUnfinished(model)) return
     const plan = loadPlan(status, model.name)
     if (plan.kind === 'use' || plan.kind === 'choose') {
       requestLoad(model)
@@ -1159,8 +1178,8 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
     recommendedCardLoading.current = false
   }
 
-  // A model downloaded from the chat's offer loads once the catalog lists it,
-  // when nothing holds model changes; a model loaded meanwhile wins.
+  // A model downloaded from the chat's offer loads once the catalog lists it
+  // complete, when nothing holds model changes; a model loaded meanwhile wins.
   useEffect(() => {
     if (!loadAfterDownload) return
     const model = chatModels(status).find((m) => m.name === loadAfterDownload)
@@ -1168,7 +1187,7 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
       setLoadAfterDownload(null)
       return
     }
-    if (!model) return
+    if (!model || unfinishedDownload(model, download)) return
     if (model.supported === false) {
       setLoadAfterDownload(null)
       onError?.(model.unsupportedReason || `${friendlyModelName(model.name)} can't run on this board.`)
@@ -1177,7 +1196,7 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
     if (!allowed.changeChatModel) return
     setLoadAfterDownload(null)
     loadChatModel(model)
-  }, [loadAfterDownload, status, chatModel, allowed.changeChatModel])
+  }, [loadAfterDownload, status, download, chatModel, allowed.changeChatModel])
 
   // --- speech output ----------------------------------------------------------
 
@@ -2199,11 +2218,14 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
             title={chatModel ? chatModel.name : ''}
           >
             {!chatModel && <option value="">{chatModels(status).length ? 'Choose a model to load' : 'No models on the board'}</option>}
-            {chatModels(status).map((m) => (
-              <option key={m.name} value={m.name} disabled={m.supported === false} title={m.unsupportedReason || undefined}>
-                {modelLabel(m)}{keepsSeveral && (status?.loaded || []).includes(m.name) ? ' · loaded' : ''}{m.supported === false ? ' · not supported' : ''}
-              </option>
-            ))}
+            {chatModels(status).map((m) => {
+              const unfinished = unfinishedDownload(m, download)
+              return (
+                <option key={m.name} value={m.name} disabled={m.supported === false || Boolean(unfinished)} title={m.unsupportedReason || m.incompleteReason || undefined}>
+                  {modelLabel(m)}{keepsSeveral && (status?.loaded || []).includes(m.name) ? ' · loaded' : ''}{m.supported === false ? ' · not supported' : unfinished ? ` · ${unfinished}` : ''}
+                </option>
+              )
+            })}
             <option value={MANAGE_MODELS}>Manage models</option>
           </select>
         </label>
@@ -2557,6 +2579,7 @@ export default function GenAIView({ onError, onStatus, selectedBoardGeneration =
               onCheckAgain={checkHubAgain}
             />
           )}
+          {messages.length === 0 && !firstModel && download && <DownloadProgress download={download} />}
           {messages.length === 0 && !firstModel && (
             <div className="genai-welcome">
               <p className="genai-welcome-title">
@@ -3440,7 +3463,7 @@ function SettingsTabs({ active, onChange, modelCount }) {
   )
 }
 
-// What can be done with a model from its row: download, load or unload it.
+// What can be done with a model from its row: download, load, use or unload it.
 function ModelActions({ row, activeName, allowed, canDownload, downloadNote, onDownload, onLoad, onUnload, onUseSpeech }) {
   const { model, name } = row
   if (!model) {
@@ -3466,9 +3489,9 @@ function ModelActions({ row, activeName, allowed, canDownload, downloadNote, onD
   }
   return (
     <>
-      {/* Another model answers: Load on a loaded model makes this one answer, at once. */}
+      {/* Another model answers: Use makes this loaded one answer, at once. */}
       {model.name !== activeName && (
-        <button type="button" className="btn-tonal genai-small" disabled={!allowed.changeChatModel} title="Answer with this model" aria-label={`Load ${name}`} onClick={() => onLoad(model)}>Load</button>
+        <button type="button" className="btn-tonal genai-small" disabled={!allowed.changeChatModel} title="Answer with this model" aria-label={`Use ${name}`} onClick={() => onLoad(model)}>Use</button>
       )}
       <button type="button" className="btn-ghost genai-small" disabled={!allowed.changeChatModel} aria-label={`Unload ${name}`} onClick={() => onUnload(model)}>Unload</button>
     </>

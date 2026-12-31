@@ -14,17 +14,18 @@ function json(route, body, status = 200) {
 
 // A board with a chat model in use, another on disk and a speech model, that can keep two chat
 // models loaded. `hub` is what Hugging Face answers; `searches` and `cards` count what was asked.
-async function mockBoard(page, { hub = true, maxResident = 2, offered = 0, loaded = [QWEN] } = {}) {
+// `chat: false` leaves only the speech model, so the chat offers a first model.
+async function mockBoard(page, { hub = true, maxResident = 2, offered = 0, loaded = [QWEN], chat = true } = {}) {
   const board = {
     catalog: [
-      { name: QWEN, type: 'chat', sizeBytes: 893_000_000 },
-      { name: LLAMA, type: 'chat', sizeBytes: 3_700_000_000 },
+      ...(chat ? [{ name: QWEN, type: 'chat', sizeBytes: 893_000_000 }, { name: LLAMA, type: 'chat', sizeBytes: 3_700_000_000 }] : []),
       { name: WHISPER, type: 'asr', activeAsr: true, sizeBytes: 1_300_000_000 }
     ],
     loaded,
     posts: [],
     hub,
     statusDelay: 0,
+    statusFails: false,
     hubEnabled: true,
     searches: 0,
     cards: 0,
@@ -40,7 +41,7 @@ async function mockBoard(page, { hub = true, maxResident = 2, offered = 0, loade
       if (path === 'models/hub/download') {
         const repoId = request.postDataJSON().repoId
         // The board can list a model before its download ends.
-        const model = { name: repoId.split('/')[1], type: 'asr', sizeBytes: 2_400_000_000, complete: false, incompleteReason: 'download is incomplete' }
+        const model = { name: repoId.split('/')[1], type: repoId === VISION_REPO ? 'vlm' : 'asr', sizeBytes: 2_400_000_000, complete: false, incompleteReason: 'download is incomplete' }
         board.catalog.push(model)
         await new Promise((resolve) => { board.finishDownload = resolve })
         model.complete = true
@@ -59,6 +60,7 @@ async function mockBoard(page, { hub = true, maxResident = 2, offered = 0, loade
     if (path === 'health') return json(route, { ok: true, api_version: 1, model_server: { reachable: true }, features: { rag: true, benchmark: true } })
     if (path === 'models/status') {
       await new Promise((resolve) => setTimeout(resolve, board.statusDelay))
+      if (board.statusFails) return json(route, { error: 'Bad Gateway' }, 502)
       return json(route, {
         catalog: board.catalog,
         loaded: board.loaded,
@@ -96,7 +98,8 @@ async function mockBoard(page, { hub = true, maxResident = 2, offered = 0, loade
   return board
 }
 
-async function openGenAI(page) {
+// A board without a chat model has no Model menu to wait for: the chat offers a first model.
+async function openGenAI(page, { chat = true } = {}) {
   await page.addInitScript(() => {
     try {
       window.localStorage.setItem('neat-insight:onboarding-seen', '1')
@@ -104,7 +107,8 @@ async function openGenAI(page) {
     } catch {}
   })
   await page.goto('/genai')
-  await expect(modelMenu(page)).toBeEnabled()
+  if (chat) await expect(modelMenu(page)).toBeEnabled()
+  else await expect(page.getByRole('heading', { name: 'Get a model to start chatting' })).toBeVisible()
 }
 
 const modelMenu = (page) => page.locator('.genai-model-picker select')
@@ -474,15 +478,17 @@ test('another board refreshes the saved catalog', async ({ page }) => {
   await expect.poll(() => board.searches).toBe(2)
 })
 
-test('Load on a loaded model makes it answer, without loading anything', async ({ page }) => {
+test('Use on a loaded model makes it answer, without loading anything', async ({ page }) => {
   const board = await mockBoard(page, { loaded: [QWEN, LLAMA] })
   await openGenAI(page)
   await settingsButton(page).click()
   await expect(page.getByText('Qwen3 0.6B in use')).toBeVisible()
+  await expect(row(page, 'Llama 3.2 3B').getByRole('button', { name: 'Load Llama 3.2 3B', exact: true })).toHaveCount(0)
 
-  await row(page, 'Llama 3.2 3B').getByRole('button', { name: 'Load Llama 3.2 3B', exact: true }).click()
+  await row(page, 'Llama 3.2 3B').getByRole('button', { name: 'Use Llama 3.2 3B', exact: true }).click()
   await expect(page.getByText('Llama 3.2 3B in use')).toBeVisible()
-  await expect(row(page, 'Qwen3 0.6B').getByRole('button', { name: 'Load Qwen3 0.6B', exact: true })).toBeVisible()
+  await expect(row(page, 'Qwen3 0.6B').getByRole('button', { name: 'Use Qwen3 0.6B', exact: true })).toBeVisible()
+  await expect(row(page, 'Qwen3 0.6B').getByRole('button', { name: 'Unload Qwen3 0.6B', exact: true })).toBeVisible()
   expect(board.posts).toEqual([])
 })
 
@@ -515,6 +521,43 @@ test('a download shows in its row, and the model lands on the board', async ({ p
   await expect(row(page, 'Whisper medium').getByRole('button', { name: 'Load Whisper medium' })).toBeEnabled()
   await expect(page.getByText('4 models on this DevKit')).toBeVisible()
   await expect(row(page, 'Qwen3 VL 4B').getByRole('button', { name: 'Download Qwen3 VL 4B' })).toBeEnabled()
+})
+
+test('the Model menu offers a chat model only once its download finishes', async ({ page }) => {
+  const board = await mockBoard(page)
+  await openGenAI(page)
+  await settingsButton(page).click()
+  await row(page, 'Qwen3 VL 4B').getByRole('button', { name: 'Download Qwen3 VL 4B' }).click()
+
+  const vision = modelMenu(page).locator('option', { hasText: 'Qwen3 VL 4B' })
+  await expect(vision).toContainText('downloading')
+  await expect(vision).toHaveJSProperty('disabled', true)
+  await expect(modelMenu(page).locator('option', { hasText: 'Llama 3.2 3B' })).toHaveJSProperty('disabled', false)
+
+  board.finishDownload()
+  await expect(vision).toHaveJSProperty('disabled', false)
+  await expect(vision).not.toContainText('download')
+  expect(board.posts).not.toContain('models/load')
+})
+
+test('the first model\'s download keeps its progress until it ends, then the model loads', async ({ page }) => {
+  const board = await mockBoard(page, { chat: false, loaded: [] })
+  await openGenAI(page, { chat: false })
+  await page.locator('.genai-first-model').getByRole('button', { name: /Download Qwen3 VL 4B/ }).click()
+
+  // The board lists the model part way, and a status read fails: the progress stays.
+  const vision = modelMenu(page).locator('option', { hasText: 'Qwen3 VL 4B' })
+  await expect(vision).toHaveJSProperty('disabled', true)
+  const progress = page.locator('.genai-download')
+  await expect(progress).toBeVisible()
+  board.statusFails = true
+  await expect(vision).toHaveCount(0)
+  await expect(progress).toBeVisible()
+  board.statusFails = false
+  expect(board.posts).not.toContain('models/load')
+
+  board.finishDownload()
+  await expect.poll(() => board.posts).toContain('models/load')
 })
 
 test('a reload during a download shows it unfinished, and it can\'t be loaded', async ({ page }) => {

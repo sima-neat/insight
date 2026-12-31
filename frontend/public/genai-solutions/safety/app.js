@@ -603,6 +603,17 @@
       if (this.listening && this.recognition) this.recognition.stop();
     }
 
+    /** Stops listening and drops the old recognizer's late events. A fresh
+     *  recognizer lets the user start again at once. */
+    cancelListening() {
+      const r = this.recognition;
+      if (!this.listening || !r) return;
+      r.onresult = r.onerror = r.onend = null;
+      this.listening = false;
+      r.abort();
+      this._initSTT();
+    }
+
     /** Speak `text` in the configured language. Returns a status string the
      *  caller can surface, or null on success. */
     speak(text) {
@@ -1496,20 +1507,13 @@
         this.voice.stopListening();
         return;
       }
-      const restoreMic = () => {
-        this.el.micBtn.classList.remove("recording");
-        this.el.micBtn.setAttribute("aria-pressed", "false");
-        this.el.micBtn.setAttribute("aria-label", "Start voice input");
-      };
-      this.el.micBtn.classList.add("recording");
-      this.el.micBtn.setAttribute("aria-pressed", "true");
-      this.el.micBtn.setAttribute("aria-label", "Stop voice input");
+      this._setMicRecording(true);
       this._setStatus("Listening…", "info");
       this.voice.startListening({
         onPartial: (text) => { this.el.input.value = text; this._autosize({ currentTarget: this.el.input }); },
         onFinal: (text) => { if (text) this.el.input.value = text; },
         onError: (code, { offline } = {}) => {
-          restoreMic();
+          this._setMicRecording(false);
           let msg;
           if (offline) {
             msg = "Speech recognition unavailable offline — type your report instead.";
@@ -1525,10 +1529,16 @@
           this._setStatus(msg, "error");
         },
         onEnd: () => {
-          restoreMic();
+          this._setMicRecording(false);
           if (this.el.status.textContent === "Listening…") this._setStatus("");
         },
       });
+    }
+
+    _setMicRecording(recording) {
+      this.el.micBtn.classList.toggle("recording", recording);
+      this.el.micBtn.setAttribute("aria-pressed", String(recording));
+      this.el.micBtn.setAttribute("aria-label", recording ? "Stop voice input" : "Start voice input");
     }
 
     _toggleAutoRead() {
@@ -1565,6 +1575,12 @@
             { type: "image_url", image_url: { url: image.dataUri } },
           ]
         : text;
+
+      // Dictation must not refill the input once the report is sent.
+      if (this.voice.listening) {
+        this.voice.cancelListening();
+        this._setMicRecording(false);
+      }
 
       this.messages.push({ role: "user", content: userContent });
       this.renderer.addMessage("user", { text: text || "(image)", imageDataUri: image?.dataUri || null });

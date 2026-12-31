@@ -1,0 +1,14 @@
+--- a/fftools/ffmpeg_demux.c
++++ b/fftools/ffmpeg_demux.c
+@@ -133,9 +133,9 @@
+     /* number of streams that the user was warned of */
+     int                   nb_streams_warn;
+ 
+-    float                 readrate;
++    double                readrate;
+     double                readrate_initial_burst;
+-    float                 readrate_catchup;
++    double                readrate_catchup;
+ 
+     Scheduler            *sch;
+ 
