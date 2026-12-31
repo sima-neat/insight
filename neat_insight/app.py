@@ -3944,8 +3944,11 @@ def pull_source():
     with _sources_lock:
         became_webcam = any(s.get("index") == index and s.get("type") == SOURCE_TYPE_WEBCAM for s in load_sources())
         moved_on = _slot_generation(index) != generation
-        if moved_on or became_webcam or _pull_record(index) or media_stream_is_running(index) or _external_holder(index, snapshot):
+        if moved_on or became_webcam or _pull_record(index) or media_stream_is_running(index):
             return _json_error(f"src{index} changed while the camera was being checked. Try again.", 409)
+        holder = _external_holder(index, snapshot)
+        if holder:
+            return _external_conflict_error(index, holder)
         # Reserve the slot: from here every route sees it as pulled, while MediaMTX is
         # configured outside the lock. Only this request clears `changing` or drops the record.
         _bump_slot(index)

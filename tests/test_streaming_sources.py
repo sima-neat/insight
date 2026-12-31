@@ -2894,7 +2894,9 @@ class PullSourceTests(_SourceFixture):
 
         response = self._pull_with(self._cached_client(api, calls), probe_while_a_publisher_connects)
         self.assertEqual(response.status_code, 409, response.get_json())
-        self.assertIn("src3", response.get_json()["error"])
+        # The same answer as a publisher that was there before the probe, so the user is told about Take over.
+        self.assertEqual(response.get_json()["error"],
+                         "src3 is in use by an external publisher (rtsp 172.19.0.1). Use Take over to disconnect it.")
         self.assertEqual([c for c in calls if c[0] != "GET"], [])  # the pull was not configured
         self.assertIsNone(app_module.pull_registry.get(3))
 
